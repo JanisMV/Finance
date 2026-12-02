@@ -24,7 +24,7 @@ def get_database_url() -> str:
     except Exception:
         pass
 
-    return "postgresql://postgres:evbYwdacAy3fn05z@localhost:5432/finance_analyzer"
+    return "postgresql://postgres.hgdhkvpaksiinpcgvakf:evbYwdacAy3fn05z@aws-1-eu-west-1.pooler.supabase.com:6543/postgres"
 
 
 @contextmanager
@@ -39,45 +39,6 @@ def get_connection():
         raise
     finally:
         conn.close()
-
-
-def init_watchlist_tables() -> None:
-    """Crée les tables watchlists et watchlist_items si elles n'existent pas."""
-    sql = """
-    CREATE TABLE IF NOT EXISTS watchlists (
-        id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-        user_id BIGINT NOT NULL,
-        name VARCHAR(100) NOT NULL,
-        description TEXT,
-        is_default BOOLEAN NOT NULL DEFAULT FALSE,
-        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-
-        CONSTRAINT fk_watchlists_user
-            FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
-        CONSTRAINT uq_user_watchlist_name
-            UNIQUE (user_id, name)
-    );
-
-    CREATE TABLE IF NOT EXISTS watchlist_items (
-        id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-        watchlist_id BIGINT NOT NULL,
-        ticker VARCHAR(25) NOT NULL,
-        asset_type VARCHAR(20),
-        target_price NUMERIC(18, 6),
-        notes VARCHAR(255),
-        position INTEGER NOT NULL DEFAULT 0,
-        added_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-
-        CONSTRAINT fk_items_watchlist
-            FOREIGN KEY (watchlist_id) REFERENCES watchlists(id) ON DELETE CASCADE,
-        CONSTRAINT uq_watchlist_ticker
-            UNIQUE (watchlist_id, ticker)
-    );
-    """
-    with get_connection() as conn:
-        with conn.cursor() as cur:
-            cur.execute(sql)
 
 
 def get_user_watchlists(user_id: int) -> list[dict]:

@@ -50,13 +50,6 @@ st.set_page_config(
     layout="wide"
 )
 
-# Initialisation des tables watchlists côté BDD
-try:
-    wdb.init_watchlist_tables()
-except Exception as e:
-    st.error(f"Erreur initialisation tables watchlists : {e}")
-
-
 def get_current_user_id() -> int | None:
     """Récupère l'ID de l'utilisateur connecté depuis st.session_state."""
     for key in ("user_id", "id", "current_user_id"):

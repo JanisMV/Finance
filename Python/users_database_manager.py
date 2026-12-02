@@ -4,11 +4,11 @@ import bcrypt
 
 
 DB_CONFIG = {
-    "host": "localhost",
-    "database": "finance_analyzer",
-    "user": "postgres",
+    "host": "aws-1-eu-west-1.pooler.supabase.com",
+    "database": "postgres",
+    "user": "postgres.hgdhkvpaksiinpcgvakf",
     "password": "evbYwdacAy3fn05z",
-    "port": "5432"
+    "port": "6543"
 }
 
 
