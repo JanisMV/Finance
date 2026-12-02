@@ -1,5 +1,9 @@
-streamlit>=1.40.0
-yfinance>=0.2.65
-pandas>=2.0
-matplotlib>=3.8
-seaborn>=0.13
+streamlit
+pandas
+numpy
+plotly
+yfinance
+scipy
+tqdm
+psycopg2-binary
+bcrypt
