@@ -7,3 +7,4 @@ scipy
 tqdm
 psycopg2-binary
 bcrypt
+supabase

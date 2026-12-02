@@ -1,6 +1,7 @@
 import streamlit as st
 import yfinance as yf
 import pandas as pd
+import numpy as np
 import plotly.graph_objects as go
 import plotly.express as px
 import warnings
@@ -8,13 +9,16 @@ from pathlib import Path
 from users_database_manager import user_interface
 import watchlist_database_manager as wdb
 import rpo_engine as rpo
-import os
 
 
 """
-Vérifier que rpo_engine fait pas des calcules notamment sur le global rankings (a quoi sert defaul weight...)
-Y a des calculs c nimporte quoi CAGR de 97 wtf
-Afficher moy min max de Matrice de corrélation
+Ca recharge pas matrice de corrélation après HRP 
+Permettre de tout scroller
+EXTREMEMENT LONG de calculer les métriques sur tout l'historique
+
+Afficher moy min max de Matrice de corrélation -> ajouté dans RPO HRP
+
+download data pas du tout utilisé!!! -> première fois connexion au user, si c un nouveau jour on redownload les données
 
 Ajout Portfolio
 
@@ -31,12 +35,6 @@ notamment, via les matrices de corrélations, le nombre/les proportions en fonct
 |||||||||||||||||||||||||| backtest sur n'importe quelle date et comparer benchmark MSCI World
 
 Backtest h24 avec les portfolios
-
-
-(et plus tard on créera Portfolio ou faudra juste créer un compte et ca enregistre ton portfolio et te fait un
-rapport journalier via notifications mais bref cest dans longtemps). Dans RPO (recherche portfolio optimisé) on va intégrer nos
-fonctions pythons pour afficher la liste des "meilleures" actions, avec le graphe de leur valeur pour chaque caractéristiques et
-la matrice des corrélations
 """
 
 BASE_DIR = Path(__file__).parent
@@ -49,6 +47,7 @@ st.set_page_config(
     page_icon=str(LOGO),
     layout="wide"
 )
+
 
 def get_current_user_id() -> int | None:
     """Récupère l'ID de l'utilisateur connecté depuis st.session_state."""
@@ -139,7 +138,6 @@ with tab_recherche:
 
     recherche = st.text_input("Nom d'un actif, indice, ETF...")
 
-    # Dès qu'une nouvelle recherche est faite, on referme le cadre d'ajout à la watchlist
     if recherche != st.session_state.derniere_recherche:
         st.session_state.derniere_recherche = recherche
         st.session_state.afficher_ajout_watchlist = False
@@ -240,7 +238,6 @@ with tab_recherche:
 
         donnees = st.session_state.donnees
 
-        # Courbes brutes
         fig_brut = go.Figure()
         for ticker, close in donnees.items():
             fig_brut.add_trace(
@@ -256,7 +253,6 @@ with tab_recherche:
             hovermode="x unified"
         )
 
-        # Base 100 et corrélations (si au moins 2 actifs)
         fig_base100 = None
         fig_corr = None
 
@@ -300,7 +296,6 @@ with tab_recherche:
             )
             fig_corr.update_layout(title="Corrélation des rendements")
 
-        # Performances annuelles
         perf_annuelles = pd.DataFrame()
         for ticker, close in donnees.items():
             annual_close = close.resample("YE").last()
@@ -324,7 +319,6 @@ with tab_recherche:
             barmode="group"
         )
 
-        # Statistiques avancées
         stats = []
         for ticker, close in donnees.items():
             close = close.dropna()
@@ -441,7 +435,6 @@ with tab_recherche:
                                 placeholder="Ex. Suivi trimestriel"
                             )
 
-                            # Type conservé automatiquement par défaut (pas d'input modifiable)
                             type_defaut = st.session_state.types_actifs.get(actif_choisi)
 
                             target_price_input = st.number_input(
@@ -578,10 +571,10 @@ with tab_rpo:
             "Rendez-vous dans l'onglet « Connexion / Inscription »."
         )
     else:
-        if "rpo_stock_file" not in st.session_state:
-            st.session_state.rpo_stock_file = None
         if "rpo_stocks_df" not in st.session_state:
             st.session_state.rpo_stocks_df = None
+        if "rpo_tickers_filter" not in st.session_state:
+            st.session_state.rpo_tickers_filter = None
         if "rpo_metrics_df" not in st.session_state:
             st.session_state.rpo_metrics_df = None
         if "rpo_rankings" not in st.session_state:
@@ -593,41 +586,48 @@ with tab_rpo:
         if "rpo_hrp_corr" not in st.session_state:
             st.session_state.rpo_hrp_corr = None
 
-        # 1. Source des actions (import CSV/XLSX ou europe_stocks.csv)
-        st.subheader("1. Source des actions")
+        # 1. Source des actions (base SQL `stocks` + filtre optionnel CSV/XLSX)
+        st.subheader("1. Univers d'actions (SQL)")
         st.caption(
-            "Format attendu : un fichier `.csv`, `.xlsx` ou `.xls` contenant "
-            "au minimum les colonnes `YahooTicker` et `Name`."
+            "Les actions et historiques proviennent directement de la base SQL (`stocks` & `stock_prices`). "
+            "Tu peux aussi importer un fichier `.csv`/`.xlsx` pour filtrer sur un sous-ensemble de tickers."
         )
 
         col_src1, col_src2 = st.columns([2, 1])
         with col_src1:
             uploaded_stocks = st.file_uploader(
-                "Importer un fichier d'actions (CSV / XLSX)",
+                "Filtrer via un fichier d'actions (CSV / XLSX, optionnel)",
                 type=["csv", "xlsx", "xls"],
                 key="rpo_file_uploader"
             )
         with col_src2:
             st.write("")
             st.write("")
-            if st.button("Actions européennes", use_container_width=True, key="btn_rpo_europe"):
+            if st.button("Charger toutes les actions SQL", use_container_width=True, key="btn_rpo_load_sql"):
                 try:
-                    csv_path, df_eu = rpo.resolve_stock_file(
-                        uploaded_file=None,
-                        default_csv_path="europe_stocks.csv"
-                    )
-                    st.session_state.rpo_stock_file = csv_path
-                    st.session_state.rpo_stocks_df = df_eu
-                    st.success(f"Chargé {len(df_eu)} actions depuis `europe_stocks.csv`.")
+                    df_sql = rpo.load_stocks_from_db()
+                    st.session_state.rpo_stocks_df = df_sql
+                    st.session_state.rpo_tickers_filter = None
+                    st.success(f"Chargé {len(df_sql)} actions depuis la table `stocks`.")
                 except Exception as e:
-                    st.error(f"Erreur chargement Actions européennes : {e}")
+                    st.error(f"Erreur chargement table `stocks` : {e}")
+
+        if st.session_state.rpo_stocks_df is None:
+            try:
+                st.session_state.rpo_stocks_df = rpo.load_stocks_from_db()
+            except Exception as e:
+                st.error(f"Erreur initiale chargement `stocks` : {e}")
 
         if uploaded_stocks is not None:
             try:
-                csv_path, df_up = rpo.resolve_stock_file(uploaded_file=uploaded_stocks)
-                st.session_state.rpo_stock_file = csv_path
-                st.session_state.rpo_stocks_df = df_up
-                st.success(f"Fichier « {uploaded_stocks.name} » chargé ({len(df_up)} actions).")
+                filt = rpo.parse_uploaded_tickers(uploaded_stocks)
+                st.session_state.rpo_tickers_filter = filt
+                if st.session_state.rpo_stocks_df is not None and not st.session_state.rpo_stocks_df.empty:
+                    filtered_df = st.session_state.rpo_stocks_df[
+                        st.session_state.rpo_stocks_df["YahooTicker"].isin(filt)
+                    ]
+                    st.session_state.rpo_stocks_df = filtered_df
+                st.success(f"Filtre appliqué : {len(filt)} tickers depuis « {uploaded_stocks.name} ».")
             except Exception as e:
                 st.error(f"Erreur import fichier : {e}")
 
@@ -638,22 +638,10 @@ with tab_rpo:
                 hide_index=True
             )
 
-        # 2. Calcul des métriques via metrics.generate_metrics()
-        st.subheader("2. Calcul des métriques")
-        col_m1, col_m2, col_m3 = st.columns(3)
+        # 2. Calcul des métriques depuis `stock_prices` -> `stock_metrics`
+        st.subheader("2. Calcul des métriques (depuis `stock_prices`)")
+        col_m1, col_m2 = st.columns(2)
         with col_m1:
-            data_folder_input = st.text_input(
-                "Dossier des CSV historiques",
-                value="Stocks Data",
-                key="rpo_data_folder"
-            )
-        with col_m2:
-            metrics_folder_input = st.text_input(
-                "Dossier de sortie métriques",
-                value="Metrics",
-                key="rpo_metrics_folder"
-            )
-        with col_m3:
             rf_input = st.number_input(
                 "Risk-Free Rate",
                 min_value=0.0,
@@ -662,24 +650,30 @@ with tab_rpo:
                 step=0.005,
                 key="rpo_rf"
             )
+        with col_m2:
+            years_metrics_input = st.number_input(
+                "Fenêtre historique max (années, 0 = tout l'historique SQL)",
+                min_value=0,
+                max_value=50,
+                value=0,
+                step=1,
+                key="rpo_metrics_years"
+            )
 
         if st.button("Calculer les métriques", key="btn_rpo_calc_metrics"):
-            if st.session_state.rpo_stock_file is None:
-                st.warning("Importe un fichier ou clique sur « Actions européennes ».")
-            else:
-                try:
-                    with st.spinner("Calcul des métriques en cours..."):
-                        df_m, ranks = rpo.run_metrics(
-                            stock_file=st.session_state.rpo_stock_file,
-                            data_folder=data_folder_input,
-                            metrics_folder=metrics_folder_input,
-                            risk_free_rate=rf_input
-                        )
-                    st.session_state.rpo_metrics_df = df_m
-                    st.session_state.rpo_rankings = ranks
-                    st.success(f"Métriques calculées pour {len(df_m)} actions.")
-                except Exception as e:
-                    st.error(f"Erreur calcul métriques : {e}")
+            try:
+                with st.spinner("Calcul des métriques depuis la base SQL..."):
+                    df_m, ranks = rpo.run_metrics(
+                        tickers_filter=st.session_state.rpo_tickers_filter,
+                        risk_free_rate=rf_input,
+                        years_history=years_metrics_input if years_metrics_input > 0 else None,
+                        persist_to_db=True
+                    )
+                st.session_state.rpo_metrics_df = df_m
+                st.session_state.rpo_rankings = ranks
+                st.success(f"Métriques calculées et enregistrées pour {len(df_m)} actions.")
+            except Exception as e:
+                st.error(f"Erreur calcul métriques : {e}")
 
         # 3. Classements individuels par métrique
         if st.session_state.rpo_rankings:
@@ -698,7 +692,7 @@ with tab_rpo:
         # 4. Global Ranking avec curseurs de pondération
         if st.session_state.rpo_metrics_df is not None and not st.session_state.rpo_metrics_df.empty:
             st.subheader("4. Classement Global (pondérations)")
-            st.caption("Ajuste les curseurs pour pondérer chaque métrique dans le GlobalScore.")
+            st.caption("Ajuste les curseurs pour pondérer chaque métrique dans le GlobalScore (`global_rankings`).")
 
             weights = {}
             w_cols = st.columns(3)
@@ -716,12 +710,9 @@ with tab_rpo:
             if st.button("Calculer Global Ranking", key="btn_rpo_global"):
                 try:
                     with st.spinner("Calcul du classement global..."):
-                        global_df, _ = rpo.run_global_ranking(
-                            metrics_dir=metrics_folder_input,
-                            weights=weights
-                        )
+                        global_df, _ = rpo.run_global_ranking(weights=weights)
                     st.session_state.rpo_global_df = global_df
-                    st.success("Classement global calculé.")
+                    st.success("Classement global calculé et sauvegardé en base.")
                 except Exception as e:
                     st.error(f"Erreur classement global : {e}")
 
@@ -773,12 +764,8 @@ with tab_rpo:
 
             if st.button("Lancer HRP", key="btn_rpo_hrp"):
                 try:
-                    ranking_path = os.path.join(metrics_folder_input, "Global_Ranking.csv")
-                    output_path = os.path.join(metrics_folder_input, "HRP_Selected.csv")
-                    with st.spinner("Exécution de hrp_selection..."):
+                    with st.spinner("Exécution de hrp_selection sur les données SQL..."):
                         sel_df, corr_df, _ = rpo.run_hrp(
-                            ranking_file=ranking_path,
-                            output_file=output_path,
                             x=int(x_hrp),
                             top_n=int(pool_top_n),
                             years_history=int(years_hist)
@@ -799,6 +786,14 @@ with tab_rpo:
 
         if st.session_state.rpo_hrp_corr is not None and not st.session_state.rpo_hrp_corr.empty:
             corr_matrix = st.session_state.rpo_hrp_corr
+            vals = corr_matrix.to_numpy()
+            if vals.shape[0] > 1:
+                off_diag = vals[~np.eye(vals.shape[0], dtype=bool)]
+                c_min, c_moy, c_max = st.columns(3)
+                c_min.metric("Corrélation min", f"{np.min(off_diag):.3f}")
+                c_moy.metric("Corrélation moyenne", f"{np.mean(off_diag):.3f}")
+                c_max.metric("Corrélation max", f"{np.max(off_diag):.3f}")
+
             fig_hrp_corr = px.imshow(
                 corr_matrix,
                 text_auto=".2f" if corr_matrix.shape[0] <= 25 else False,
@@ -829,7 +824,6 @@ with tab_watchlists:
             st.error(f"Erreur chargement watchlists : {e}")
             watchlists = []
 
-        # Bouton pour ouvrir/fermer le bloc de création (fermé par défaut)
         if st.button(
             "Fermer le formulaire" if st.session_state.ouvrir_creer_watchlist else "+ Créer une nouvelle watchlist",
             key="btn_toggle_create_wl"
@@ -867,7 +861,6 @@ with tab_watchlists:
             }
 
             def on_change_watchlist():
-                # Referme le formulaire de création lorsqu'on change ou consulte une watchlist
                 st.session_state.ouvrir_creer_watchlist = False
 
             wl_selection_label = st.selectbox(
