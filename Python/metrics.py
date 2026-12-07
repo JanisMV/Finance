@@ -1,225 +1,181 @@
+"""Calcul des métriques brutes et chargement optimisé des séries PostgreSQL."""
+from __future__ import annotations
+import io
 import numpy as np
 import pandas as pd
-from tqdm import tqdm
-
+from db import get_connection
 from metrics_database import save_metrics
-from users_database_manager import get_connection
 
 RISK_FREE_RATE = 0.02
+DEFAULT_WINDOW_YEARS = 5
+DEFAULT_STALE_DAYS = 5
+DEFAULT_MIN_ADV_EUR = 0.0
 
 
 def calculate_rsi(prices: pd.Series, period: int = 14) -> pd.Series:
-    delta = prices.diff()
+    """Calcule le RSI de Wilder, utile sur historique tronqué avec chauffe suffisante."""
+    p = pd.Series(prices, dtype=float)
+    delta = p.diff()
+    gain, loss = delta.clip(lower=0.0), (-delta).clip(lower=0.0)
+    avg_gain = gain.ewm(alpha=1.0 / period, min_periods=period, adjust=False).mean()
+    avg_loss = loss.ewm(alpha=1.0 / period, min_periods=period, adjust=False).mean()
+    rs = avg_gain / avg_loss.replace(0.0, np.nan)
+    rsi = 100.0 - 100.0 / (1.0 + rs)
+    rsi = rsi.where(avg_loss != 0.0, 100.0)
+    return rsi.where(~((avg_gain == 0.0) & (avg_loss == 0.0)), 50.0)
 
-    gain = delta.where(delta > 0.0, 0.0)
-    loss = -delta.where(delta < 0.0, 0.0)
 
-    avg_gain = gain.rolling(period).mean()
-    avg_loss = loss.rolling(period).mean()
+def latest_technical_metrics(prices: pd.Series) -> dict:
+    """Calcule RSI/MM200 sur les 500 derniers points (avec chauffe supérieure à 200)."""
+    tail = prices.iloc[-500:]
+    rsi = calculate_rsi(tail).iloc[-1]
+    ma = tail.rolling(200, min_periods=200).mean()
+    current = ma.iloc[-1]
+    previous = ma.iloc[-21] if len(ma) >= 21 else np.nan
+    last = tail.iloc[-1]
+    return {
+        "RSI": float(rsi) if pd.notna(rsi) else np.nan,
+        "MM200Distance": float((last / current - 1) * 100) if pd.notna(current) and current > 0 else np.nan,
+        "MM200Slope": float((current / previous - 1) * 100) if pd.notna(current) and pd.notna(previous) and previous > 0 else np.nan,
+    }
 
-    rs = avg_gain / avg_loss
-    return 100.0 - (100.0 / (1.0 + rs))
+
+def calculate_cvar(returns: pd.Series | np.ndarray, tail_fraction: float = 0.05) -> float:
+    """CVaR historique positive en perte, extrait par partition en temps linéaire."""
+    losses = np.maximum(-np.asarray(returns, dtype=float), 0.0)
+    losses = losses[np.isfinite(losses)]
+    if not len(losses): return np.nan
+    n = max(1, int(np.ceil(len(losses) * tail_fraction)))
+    return float(np.partition(losses, len(losses) - n)[-n:].mean())
 
 
 def calculate_metrics(prices: pd.Series, risk_free_rate: float = RISK_FREE_RATE):
-    prices = prices.sort_index().dropna()
-    returns = prices.pct_change().dropna()
-
-    if len(returns) < 252:
-        return None
-
-    years = len(returns) / 252.0
-    cumulative_return = prices.iloc[-1] / prices.iloc[0]
-    cagr = cumulative_return ** (1.0 / years) - 1.0
-
-    volatility = returns.std() * np.sqrt(252.0)
-    sharpe = (
-        (returns.mean() * 252.0 - risk_free_rate) / volatility
-        if volatility > 0
-        else np.nan
-    )
-
-    downside = returns[returns < 0]
-    if len(downside) > 0:
-        downside_std = downside.std() * np.sqrt(252.0)
-        sortino = (
-            (returns.mean() * 252.0 - risk_free_rate) / downside_std
-            if downside_std > 0
-            else np.nan
-        )
-    else:
-        sortino = np.nan
-
-    running_max = prices.cummax()
-    drawdown = prices / running_max - 1.0
-    max_drawdown = drawdown.min()
-
-    calmar = cagr / abs(max_drawdown) if max_drawdown != 0 else np.nan
-
-    momentum_3m = (
-        prices.iloc[-1] / prices.iloc[-63] - 1.0
-        if len(prices) >= 63
-        else np.nan
-    )
-    momentum_6m = (
-        prices.iloc[-1] / prices.iloc[-126] - 1.0
-        if len(prices) >= 126
-        else np.nan
-    )
-    momentum_12m = (
-        prices.iloc[-1] / prices.iloc[-252] - 1.0
-        if len(prices) >= 252
-        else np.nan
-    )
-
-    rsi = calculate_rsi(prices).iloc[-1]
-    ma200 = prices.rolling(200).mean()
-
-    distance_mm200_abs = (
-        abs((prices.iloc[-1] - ma200.iloc[-1]) / ma200.iloc[-1] * 100.0)
-        if pd.notna(ma200.iloc[-1]) and ma200.iloc[-1] != 0
-        else np.nan
-    )
-
+    """Calcule métriques brutes sur une série ordonnée de cours ajustés."""
+    prices = pd.Series(prices, dtype=float).dropna().sort_index()
+    prices = prices[~prices.index.duplicated(keep="last")]
+    prices = prices[prices > 0]
+    if len(prices) < 253: return None
+    returns = prices.pct_change(fill_method=None).dropna()
+    if len(returns) < 252: return None
+    yrs = (prices.index[-1] - prices.index[0]).days / 365.25
+    if yrs <= 0: return None
+    cagr = (prices.iloc[-1] / prices.iloc[0]) ** (1.0 / yrs) - 1.0
+    rf = (1 + risk_free_rate) ** (1 / 252) - 1
+    excess = returns - rf
+    vol = returns.std(ddof=1)
+    downside = float(np.sqrt(np.mean(np.minimum(0, excess) ** 2)))
+    mdd = float((prices / prices.cummax() - 1).min())
+    mom3 = prices.iloc[-1] / prices.iloc[-64] - 1 if len(prices) >= 64 else np.nan
+    mom6 = prices.iloc[-1] / prices.iloc[-127] - 1 if len(prices) >= 127 else np.nan
+    # Momentum 12-1 : P[t-21] / P[t-252] - 1; en iloc, t-21 = -22.
+    mom12_1 = prices.iloc[-22] / prices.iloc[-253] - 1 if len(prices) >= 253 else np.nan
+    t = latest_technical_metrics(prices)
     return {
-        "CAGR": cagr * 100.0,
-        "Volatility": volatility * 100.0,
-        "Sharpe": sharpe,
-        "Sortino": sortino,
-        "MaxDrawdown": abs(max_drawdown) * 100.0,
-        "Calmar": calmar,
-        "Momentum3M": momentum_3m * 100.0,
-        "Momentum6M": momentum_6m * 100.0,
-        "Momentum12M": momentum_12m * 100.0,
-        "RSI": rsi,
-        "MM200Abs": distance_mm200_abs,
+        "CAGR": cagr * 100, "Volatility": vol * np.sqrt(252) * 100,
+        "Sharpe": float(excess.mean() / vol * np.sqrt(252)) if pd.notna(vol) and vol > 0 else np.nan,
+        "Sortino": float(excess.mean() / downside * np.sqrt(252)) if downside > 0 else np.nan,
+        "MaxDrawdown": mdd * 100, "Calmar": cagr / abs(mdd) if mdd != 0 else np.nan,
+        "Momentum3M": mom3 * 100, "Momentum6M": mom6 * 100, "Momentum12_1": mom12_1 * 100,
+        **t, "DownsideVolatility": downside * np.sqrt(252) * 100,
+        "CVaR95": calculate_cvar(returns) * 100,
     }
 
 
-def load_stocks_and_prices(
-    tickers_filter: list[str] | None = None,
-    years_history: int | None = None,
-):
-    """Charge les métadonnées depuis `stocks` et les clôtures depuis `stock_prices`."""
-    clean_tickers = None
-    if tickers_filter is not None:
-        clean_tickers = [
-            str(t).strip()
-            for t in tickers_filter
-            if pd.notna(t) and str(t).strip()
-        ]
-        if not clean_tickers:
-            return (
-                pd.DataFrame(columns=["ticker", "name"]),
-                pd.DataFrame(columns=["ticker", "date", "close"]),
-            )
+def split_by_ticker(frame: pd.DataFrame) -> list[tuple[str, pd.DataFrame]]:
+    """Découpe une table pré-triée par ticker en segments contigus via ruptures numpy."""
+    if frame.empty: return []
+    ticker = frame["ticker"].to_numpy()
+    cuts = np.flatnonzero(ticker[1:] != ticker[:-1]) + 1
+    bounds = np.r_[0, cuts, len(frame)]
+    return [(str(ticker[a]), frame.iloc[a:b]) for a, b in zip(bounds[:-1], bounds[1:])]
 
-    conditions = ["close IS NOT NULL"]
-    params: list = []
 
-    if clean_tickers:
-        conditions.append("ticker = ANY(%s)")
-        params.append(clean_tickers)
+def filter_stale_tickers(prices: pd.DataFrame, max_stale_days: int = DEFAULT_STALE_DAYS, as_of=None) -> pd.DataFrame:
+    """Conserve les tickers dont la dernière cotation est assez proche de la date max."""
+    if prices.empty: return prices.copy()
+    dates = pd.to_datetime(prices["date"])
+    cutoff = (pd.Timestamp(as_of) if as_of is not None else dates.max()) - pd.Timedelta(days=max_stale_days)
+    latest = dates.groupby(prices["ticker"]).max()
+    keep = latest[latest >= cutoff].index
+    return prices[prices["ticker"].isin(keep)].copy()
 
-    if years_history is not None and years_history > 0:
-        conditions.append("date >= (CURRENT_DATE - (%s * INTERVAL '1 year'))")
-        params.append(int(years_history))
 
-    where_sql = " AND ".join(conditions)
+def neutralize_suspicious_returns(prices: pd.Series, threshold: float = 0.40, reversal_tolerance: float = 0.08) -> pd.Series:
+    """Neutralise les sauts >40% suivis d'un retour quasi symétrique (artefact devise)."""
+    result = prices.copy()
+    r = result.pct_change(fill_method=None)
+    arr = r.to_numpy(copy=True)
+    for i in range(len(arr) - 1):
+        if np.isfinite(arr[i]) and np.isfinite(arr[i + 1]) and abs(arr[i]) > threshold:
+            reversal = (1 + arr[i]) * (1 + arr[i + 1]) - 1
+            if abs(reversal) <= reversal_tolerance:
+                arr[i:i + 2] = 0.0
+    clean_returns = pd.Series(arr, index=result.index)
+    # Reconstruction conserve le niveau initial et neutralise les deux rendements signalés.
+    return result.iloc[0] * (1 + clean_returns.fillna(0)).cumprod()
 
+
+def filter_by_adv(prices: pd.DataFrame, min_adv_eur: float = DEFAULT_MIN_ADV_EUR) -> pd.DataFrame:
+    """Filtre en ADV euros si les colonnes volume et close sont présentes; sinon échoue clairement."""
+    if min_adv_eur <= 0 or prices.empty: return prices.copy()
+    if not {"volume", "close", "ticker"}.issubset(prices.columns):
+        raise ValueError("Filtre ADV demandé mais volume/close indisponibles dans stock_prices.")
+    adv = (prices["volume"].fillna(0) * prices["close"].fillna(0)).groupby(prices["ticker"]).mean()
+    return prices[prices["ticker"].isin(adv[adv >= min_adv_eur].index)].copy()
+
+
+def load_stocks_and_prices(tickers_filter=None, years_history=DEFAULT_WINDOW_YEARS, max_stale_days=DEFAULT_STALE_DAYS, min_adv_eur=DEFAULT_MIN_ADV_EUR):
+    """Charge prix par COPY CSV en fenêtre commune; données de volume pour ADV optionnel."""
+    clean = [str(t).strip() for t in tickers_filter if pd.notna(t) and str(t).strip()] if tickers_filter is not None else None
+    if clean == []: return pd.DataFrame(columns=["ticker","name"]), pd.DataFrame(columns=["ticker","date","close","volume"])
+    where = ["p.close IS NOT NULL"]
+    params = []
+    if clean: where.append("p.ticker = ANY(%s)"); params.append(clean)
+    if years_history and years_history > 0: where.append("p.date >= CURRENT_DATE - (%s * INTERVAL '1 year')"); params.append(int(years_history))
+    sql = f"SELECT p.ticker,p.date,p.close,p.volume FROM stock_prices p WHERE {' AND '.join(where)} ORDER BY p.ticker,p.date"
     with get_connection() as conn:
-        stocks_df = pd.read_sql(
-            "SELECT ticker, name FROM stocks;",
-            conn,
-        )
-        prices_df = pd.read_sql(
-            f"""
-            SELECT ticker, date, close
-            FROM stock_prices
-            WHERE {where_sql}
-            ORDER BY ticker, date;
-            """,
-            conn,
-            params=params if params else None,
-        )
-
-    if clean_tickers:
-        stocks_df = stocks_df[stocks_df["ticker"].isin(clean_tickers)].copy()
-
-    if not prices_df.empty:
-        prices_df["date"] = pd.to_datetime(prices_df["date"])
-        prices_df["close"] = pd.to_numeric(prices_df["close"], errors="coerce")
-        prices_df = prices_df.dropna(subset=["close"])
-
-    return stocks_df, prices_df
+        stocks = pd.read_sql("SELECT ticker,name,trailing_pe,enterprise_to_ebitda,return_on_equity,profit_margin,total_debt,total_cash,ebitda FROM stocks", conn)
+        buf = io.StringIO()
+        with conn.cursor() as cur:
+            # COPY ne gère pas les paramètres psycopg2: mogrify quote les valeurs préalablement.
+            rendered = cur.mogrify(sql, tuple(params)).decode()
+            cur.copy_expert(f"COPY ({rendered}) TO STDOUT WITH CSV HEADER", buf)
+    buf.seek(0)
+    prices = pd.read_csv(buf, parse_dates=["date"], dtype={"ticker": str})
+    if not prices.empty:
+        prices = filter_stale_tickers(prices, max_stale_days)
+        prices = filter_by_adv(prices, min_adv_eur)
+    return stocks, prices
 
 
-def generate_metrics(
-    tickers_filter: list[str] | None = None,
-    risk_free_rate: float = RISK_FREE_RATE,
-    years_history: int | None = None,
-    persist_to_db: bool = True,
-):
-    stocks_df, prices_df = load_stocks_and_prices(
-        tickers_filter=tickers_filter,
-        years_history=years_history,
-    )
-
-    if prices_df.empty:
-        return pd.DataFrame(), {}
-
-    name_map = dict(zip(stocks_df["ticker"], stocks_df["name"]))
+def generate_metrics(tickers_filter=None, risk_free_rate=RISK_FREE_RATE, years_history=DEFAULT_WINDOW_YEARS, persist_to_db=True, max_stale_days=DEFAULT_STALE_DAYS, min_adv_eur=DEFAULT_MIN_ADV_EUR):
+    """Génère métriques et classements; persiste uniquement les métriques brutes."""
+    stocks, prices = load_stocks_and_prices(tickers_filter, years_history, max_stale_days, min_adv_eur)
+    if prices.empty: return pd.DataFrame(), {}
+    prices = prices.dropna(subset=["close"])
+    name_map = dict(zip(stocks.ticker, stocks.name))
+    fundamentals = stocks.set_index("ticker").to_dict("index")
     results = []
-
-    for ticker, grp in tqdm(prices_df.groupby("ticker", sort=False), desc="Métriques SQL"):
-        try:
-            series = grp.set_index("date")["close"]
-            if len(series) < 252:
-                continue
-
-            stats = calculate_metrics(series, risk_free_rate=risk_free_rate)
-            if stats is None:
-                continue
-
-            stats["Ticker"] = ticker
-            stats["Name"] = name_map.get(ticker, ticker)
+    for ticker, grp in split_by_ticker(prices):
+        series = grp.set_index("date")["close"]
+        # Exclure artefact de rendement ponctuel réversible avant analyse.
+        series = neutralize_suspicious_returns(series)
+        stats = calculate_metrics(series, risk_free_rate)
+        if stats is not None:
+            stats.update(Ticker=ticker, Name=name_map.get(ticker, ticker))
+            meta = fundamentals.get(ticker, {})
+            stats.update(TrailingPE=meta.get("trailing_pe"), EnterpriseToEbitda=meta.get("enterprise_to_ebitda"),
+                         ReturnOnEquity=meta.get("return_on_equity"), ProfitMargin=meta.get("profit_margin"),
+                         TotalDebt=meta.get("total_debt"), TotalCash=meta.get("total_cash"), EBITDA=meta.get("ebitda"))
+            debt, cash, ebitda = stats["TotalDebt"], stats["TotalCash"], stats["EBITDA"]
+            try: stats["NetDebtToEbitda"] = (float(debt or 0) - float(cash or 0)) / float(ebitda) if ebitda and float(ebitda) > 0 and debt is not None and cash is not None else np.nan
+            except (TypeError, ValueError, ZeroDivisionError): stats["NetDebtToEbitda"] = np.nan
             results.append(stats)
-
-        except Exception as e:
-            print(f"Erreur sur {ticker}: {e}")
-
     df = pd.DataFrame(results)
-    if df.empty:
-        return pd.DataFrame(), {}
-
-    rsi_extreme = abs(df["RSI"] - 50.0) / 50.0 * 100.0
-    df["MM200_Pct"] = df["MM200Abs"].rank(pct=True) * 100.0
-    df["RiskScore"] = (rsi_extreme * df["MM200_Pct"]) / 100.0
-
-    if persist_to_db:
-        save_metrics(df)
-
-    sort_rules = {
-        "CAGR": False,
-        "Sharpe": False,
-        "Sortino": False,
-        "Calmar": False,
-        "Momentum3M": False,
-        "Momentum6M": False,
-        "Momentum12M": False,
-        "Volatility": True,
-        "MaxDrawdown": True,
-        "RiskScore": False,
-    }
-
-    rankings = {}
-    for metric, ascending in sort_rules.items():
-        if metric in df.columns:
-            rankings[metric] = (
-                df[["Name", "Ticker", metric]]
-                .dropna()
-                .sort_values(metric, ascending=ascending)
-                .reset_index(drop=True)
-            )
-
-    return df, rankings
+    if df.empty: return df, {}
+    if persist_to_db: save_metrics(df)
+    from scoring import apply_scores, DEFAULT_SCORE_WEIGHTS
+    scored = apply_scores(df, DEFAULT_SCORE_WEIGHTS)
+    sort_rules = {"CAGR":False,"Sharpe":False,"Sortino":False,"Calmar":False,"Momentum3M":False,"Momentum6M":False,"Momentum12_1":False,"ValueScore":False,"QualityScore":False,"Volatility":True,"MaxDrawdown":False,"DownsideVolatility":True,"CVaR95":True,"RiskScore":True,"TechnicalHealthScore":False}
+    rankings = {m: scored[["Name","Ticker",m]].dropna().sort_values(m, ascending=a).reset_index(drop=True) for m,a in sort_rules.items() if m in scored}
+    return scored, rankings

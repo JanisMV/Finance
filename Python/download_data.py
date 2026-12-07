@@ -1,202 +1,239 @@
-import warnings
+"""Synchronisation incrementale des prix et metadonnees Yahoo Finance."""
+from __future__ import annotations
+
+import io
+from datetime import timedelta
+
+import numpy as np
 import pandas as pd
 import yfinance as yf
-from psycopg2.extras import execute_values
 
-from users_database_manager import get_connection
+from db import get_connection
 from supabase_storage import load_europe_stocks
 
-warnings.filterwarnings("ignore")
+BATCH_SIZE = 200
+OVERLAP_DAYS = 30
 
 
 def clear_tables():
-    """Vide completement stock_prices et stocks avant reecriture."""
-    print("Vidage des tables stock_prices et stocks...")
-    with get_connection() as conn:
-        with conn.cursor() as cur:
-            cur.execute("TRUNCATE TABLE stock_prices, stocks;")
-        conn.commit()
-    print("Tables videes.")
-
-
-def save_all_prices(rows):
-    if not rows:
-        return
-
-    print(f"Insertion SQL : {len(rows):,} lignes")
-
-    with get_connection() as conn:
-        with conn.cursor() as cur:
-            execute_values(
-                cur,
-                """
-                INSERT INTO stock_prices (
-                    ticker,
-                    date,
-                    open,
-                    high,
-                    low,
-                    close,
-                    volume
-                )
-                VALUES %s
-                ON CONFLICT (ticker, date)
-                DO UPDATE SET
-                    open = EXCLUDED.open,
-                    high = EXCLUDED.high,
-                    low = EXCLUDED.low,
-                    close = EXCLUDED.close,
-                    volume = EXCLUDED.volume
-                """,
-                rows,
-                page_size=10000,
-            )
-        conn.commit()
-
-
-def sync_and_download(start_date="2000-01-01", min_market_cap=None):
-    """
-    Vide les tables, recupere les infos actions avec filtre optionnel sur market_cap,
-    puis telecharge et enregistre les historiques uniquement pour les actions retenues.
-    """
-    clear_tables()
-
-    df = load_europe_stocks()
-    stock_rows = []
-    eligible_tickers = []
-    total = len(df)
-
-    for i, (_, row) in enumerate(df.iterrows(), start=1):
-        ticker = str(row["YahooTicker"]).strip() if pd.notna(row["YahooTicker"]) else None
-        name = row["Name"]
-
-        if not ticker:
-            continue
-
-        print(f"[{i}/{total}] {ticker}")
-
-        try:
-            info = yf.Ticker(ticker).info
-            market_cap = info.get("marketCap")
-
-            if min_market_cap is not None:
-                if market_cap is None or market_cap < min_market_cap:
-                    continue
-
-            stock_rows.append(
-                (
-                    ticker,
-                    name,
-                    info.get("country"),
-                    info.get("sector"),
-                    info.get("industry"),
-                    market_cap,
-                )
-            )
-            eligible_tickers.append(ticker)
-
-        except Exception as e:
-            print(f"Erreur sur {ticker}: {e}")
-            if min_market_cap is None:
-                stock_rows.append((ticker, name, None, None, None, None))
-                eligible_tickers.append(ticker)
-
-    eligible_tickers = list(dict.fromkeys(eligible_tickers))
-
-    if stock_rows:
-        with get_connection() as conn:
-            with conn.cursor() as cur:
-                execute_values(
-                    cur,
-                    """
-                    INSERT INTO stocks (
-                        ticker,
-                        name,
-                        country,
-                        sector,
-                        industry,
-                        market_cap
-                    )
-                    VALUES %s
-                    ON CONFLICT (ticker)
-                    DO UPDATE SET
-                        name = EXCLUDED.name,
-                        country = EXCLUDED.country,
-                        sector = EXCLUDED.sector,
-                        industry = EXCLUDED.industry,
-                        market_cap = EXCLUDED.market_cap
-                    """,
-                    stock_rows,
-                    page_size=1000,
-                )
-            conn.commit()
-
-    print(f"\n{len(stock_rows)} actions retenues et synchronisees.")
-
-    if not eligible_tickers:
-        print("Aucun ticker eligible pour le telechargement des prix.")
-        return 0, []
-
-    print(f"\nTelechargement Yahoo Finance pour {len(eligible_tickers)} tickers...\n")
-
-    data = yf.download(
-        tickers=eligible_tickers,
-        start=start_date,
-        auto_adjust=True,
-        group_by="ticker",
-        threads=True,
-        progress=True,
+    """Desactive volontairement : ingestion incrementale sans TRUNCATE."""
+    raise RuntimeError(
+        "Le vidage integral est interdit; utiliser sync_and_download "
+        "pour synchroniser de façon incrementale."
     )
 
-    print("\nTelechargement termine\n")
 
-    all_rows = []
-    success = 0
-    failed = []
-    total_eligible = len(eligible_tickers)
+def _metadata_frame(df):
+    """Convertit ticker et nom en tuples sans iteration pandas par ligne."""
+    return list(df[["YahooTicker", "Name"]].itertuples(index=False, name=None))
 
-    for i, ticker in enumerate(eligible_tickers, start=1):
+
+def _save_prices(frame: pd.DataFrame):
+    """Charge par COPY temporaire puis upsert des cours brut et ajuste."""
+    if frame.empty:
+        return
+    frame = frame.copy()
+    # Int64 nullable : evite l'ecriture "921.0" refusee par le type bigint.
+    frame["volume"] = pd.to_numeric(frame["volume"], errors="coerce").round().astype("Int64")
+    csv = io.StringIO()
+    frame.to_csv(csv, index=False, header=False)
+    csv.seek(0)
+    with get_connection() as conn, conn.cursor() as cur:
+        cur.execute(
+            "CREATE TEMP TABLE staging_prices (ticker text,date date,"
+            "close double precision,adj_close double precision,volume bigint) "
+            "ON COMMIT DROP"
+        )
+        cur.copy_expert("COPY staging_prices FROM STDIN WITH CSV", csv)
+        cur.execute(
+            "INSERT INTO stock_prices(ticker,date,close,adj_close,volume) "
+            "SELECT ticker,date,close,adj_close,volume FROM staging_prices "
+            "ON CONFLICT(ticker,date) DO UPDATE SET "
+            "close=EXCLUDED.close,adj_close=EXCLUDED.adj_close,volume=EXCLUDED.volume"
+        )
+
+
+def _extract(data, ticker):
+    """Extrait un ticker d'une reponse yfinance (mono-ticker ou MultiIndex)."""
+    if data is None or data.empty:
+        return pd.DataFrame()
+    if isinstance(data.columns, pd.MultiIndex):
+        if (ticker not in data.columns.get_level_values(0)
+                and ticker not in data.columns.get_level_values(1)):
+            return pd.DataFrame()
         try:
-            print(f"[{i}/{total_eligible}] {ticker}")
+            out = data[ticker].copy()
+        except KeyError:
+            out = data.xs(ticker, axis=1, level=1).copy()
+    else:
+        out = data.copy()
+    return out.dropna(how="all")
 
-            ticker_data = data[ticker].copy() if len(eligible_tickers) > 1 else data.copy()
-            ticker_data.dropna(how="all", inplace=True)
 
-            if ticker_data.empty:
-                failed.append(ticker)
-                continue
+def _fetch_batch(tickers, start, end=None):
+    """Telecharge un lot avec auto_adjust desactive pour conserver Close et Adj Close."""
+    return yf.download(
+        tickers=tickers, start=start, end=end, auto_adjust=False,
+        group_by="ticker", threads=True, progress=False, actions=False,
+    )
 
-            for date, row in ticker_data.iterrows():
-                all_rows.append(
-                    (
-                        ticker,
-                        date.date(),
-                        float(row["Open"]) if pd.notna(row["Open"]) else None,
-                        float(row["High"]) if pd.notna(row["High"]) else None,
-                        float(row["Low"]) if pd.notna(row["Low"]) else None,
-                        float(row["Close"]) if pd.notna(row["Close"]) else None,
-                        int(row["Volume"]) if pd.notna(row["Volume"]) else None,
+
+def _adjustment_changed(subset: pd.DataFrame, ticker: str, from_date) -> bool:
+    """Compare le ratio Adj Close / Close sur le recouvrement avec celui de la base."""
+    if subset.empty or "Close" not in subset or "Adj Close" not in subset:
+        return False
+    observed = (pd.to_numeric(subset["Adj Close"], errors="coerce")
+                / pd.to_numeric(subset["Close"], errors="coerce"))
+    observed = observed[observed.index >= pd.Timestamp(from_date)].dropna()
+    if observed.empty:
+        return False
+    with get_connection() as conn, conn.cursor() as cur:
+        cur.execute(
+            "SELECT close,adj_close FROM stock_prices "
+            "WHERE ticker=%s AND date >= %s ORDER BY date",
+            (ticker, from_date),
+        )
+        old_pairs = cur.fetchall()
+    # float() est indispensable : psycopg2 renvoie des Decimal pour NUMERIC.
+    oldrat = np.array(
+        [float(a) / float(b) for b, a in old_pairs
+         if a is not None and b is not None and float(b) != 0.0],
+        dtype=float,
+    )
+    if len(oldrat) == 0:
+        return False
+    n = min(len(oldrat), len(observed))
+    diff = np.abs(observed.tail(n).to_numpy(dtype=float) - oldrat[-n:])
+    return float(np.nanmedian(diff)) > 1e-3
+
+
+def sync_and_download(start_date="2015-01-01", min_market_cap=500_000_000,
+                      refresh_market_cap=False):
+    """Met a jour les metadonnees absentes et historise les prix sans effacer les tables.
+
+    Pour chaque titre connu, telechargement depuis sa derniere date - OVERLAP_DAYS.
+    Pour un titre inconnu, telechargement depuis start_date.
+    refresh_market_cap=True force la relecture de la capitalisation pour tous les titres.
+    """
+    stocks = load_europe_stocks().dropna(subset=["YahooTicker"]).copy()
+    stocks["YahooTicker"] = stocks["YahooTicker"].astype(str).str.strip()
+    all_success = []
+    failed = []
+
+    with get_connection() as conn, conn.cursor() as cur:
+        cur.execute("SELECT ticker,MAX(date) FROM stock_prices GROUP BY ticker")
+        last_dates = dict(cur.fetchall())
+        cur.execute("SELECT ticker,market_cap FROM stocks")
+        meta = dict(cur.fetchall())
+
+    pairs = _metadata_frame(stocks)
+    total = len(pairs)
+    print(f"{total} titres a traiter, lots de {BATCH_SIZE}.")
+
+    for batch_start in range(0, total, BATCH_SIZE):
+        batch = pairs[batch_start:batch_start + BATCH_SIZE]
+        tickers = [t for t, _ in batch if t]
+        print(f"\nLot {batch_start // BATCH_SIZE + 1} : "
+              f"titres {batch_start + 1} a {batch_start + len(batch)}")
+
+        # Debut du telechargement : le plus ancien point de depart du lot.
+        starts = []
+        for t in tickers:
+            last = last_dates.get(t)
+            starts.append(pd.Timestamp(start_date) if last is None
+                          else pd.Timestamp(last) - timedelta(days=OVERLAP_DAYS))
+        batch_start_date = min(starts).strftime("%Y-%m-%d") if starts else start_date
+
+        try:
+            market_data = _fetch_batch(tickers, batch_start_date)
+            print(f"  telechargement Yahoo ok ({len(tickers)} tickers depuis {batch_start_date})")
+        except Exception as exc:
+            failed.extend(tickers)
+            print(f"  ECHEC telechargement du lot : {exc}")
+            continue
+
+        for i, (ticker, name) in enumerate(batch, start=1):
+            prefix = f"  [{batch_start + i}/{total}] {ticker}"
+            try:
+                old_cap = meta.get(ticker)
+                stale = refresh_market_cap or old_cap is None
+                cap = old_cap
+                fundamentals = {}
+                try:
+                    yft = yf.Ticker(ticker)
+                    fi = yft.fast_info
+                    if stale:
+                        new_cap = fi.get("market_cap")
+                        if new_cap is not None: cap = new_cap
+                    info = yft.info or {}
+                    fundamentals = {
+                        "trailing_pe": info.get("trailingPE"),
+                        "enterprise_to_ebitda": info.get("enterpriseToEbitda"),
+                        "return_on_equity": info.get("returnOnEquity"),
+                        "profit_margin": info.get("profitMargins"),
+                        "total_debt": info.get("totalDebt"),
+                        "total_cash": info.get("totalCash"),
+                        "ebitda": info.get("ebitda"),
+                    }
+                except Exception as exc:
+                    print(f"{prefix} metadonnees fondamentales indisponibles : {exc}")
+
+                if min_market_cap is not None and (cap is None or cap < min_market_cap):
+                    print(f"{prefix} ignore (capitalisation sous le seuil)")
+                    continue
+
+                with get_connection() as conn, conn.cursor() as cur:
+                    cur.execute(
+                        "INSERT INTO stocks(ticker,name,market_cap,trailing_pe,enterprise_to_ebitda,return_on_equity,profit_margin,total_debt,total_cash,ebitda) "
+                        "VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) "
+                        "ON CONFLICT(ticker) DO UPDATE SET name=EXCLUDED.name,"
+                        "market_cap=COALESCE(EXCLUDED.market_cap,stocks.market_cap),"
+                        "trailing_pe=COALESCE(EXCLUDED.trailing_pe,stocks.trailing_pe),"
+                        "enterprise_to_ebitda=COALESCE(EXCLUDED.enterprise_to_ebitda,stocks.enterprise_to_ebitda),"
+                        "return_on_equity=COALESCE(EXCLUDED.return_on_equity,stocks.return_on_equity),"
+                        "profit_margin=COALESCE(EXCLUDED.profit_margin,stocks.profit_margin),"
+                        "total_debt=COALESCE(EXCLUDED.total_debt,stocks.total_debt),"
+                        "total_cash=COALESCE(EXCLUDED.total_cash,stocks.total_cash),"
+                        "ebitda=COALESCE(EXCLUDED.ebitda,stocks.ebitda)",
+                        (ticker, name, cap, fundamentals.get("trailing_pe"), fundamentals.get("enterprise_to_ebitda"),
+                         fundamentals.get("return_on_equity"), fundamentals.get("profit_margin"), fundamentals.get("total_debt"),
+                         fundamentals.get("total_cash"), fundamentals.get("ebitda")),
                     )
-                )
 
-            success += 1
+                subset = _extract(market_data, ticker)
+                latest = last_dates.get(ticker)
 
-        except Exception as e:
-            print(f"Erreur sur {ticker}: {e}")
-            failed.append(ticker)
+                if latest is not None:
+                    from_date = (pd.Timestamp(latest) - timedelta(days=OVERLAP_DAYS)).date()
+                    if _adjustment_changed(subset, ticker, from_date):
+                        print(f"{prefix} ajustement modifie : historique complet retelecharge")
+                        subset = _extract(_fetch_batch([ticker], start_date), ticker)
 
-    print(f"\nPreparation de {len(all_rows):,} lignes...")
-    save_all_prices(all_rows)
+                if subset.empty:
+                    failed.append(ticker)
+                    print(f"{prefix} aucune donnee")
+                    continue
 
-    print("\n================================")
-    print(f"Succes : {success}")
-    print(f"echecs : {len(failed)}")
-    print(f"Lignes enregistrees : {len(all_rows):,}")
-    print("================================\n")
+                frame = pd.DataFrame({
+                    "ticker": ticker,
+                    "date": pd.to_datetime(subset.index).date,
+                    "close": subset.get("Close"),
+                    "adj_close": subset.get("Adj Close", subset.get("Close")),
+                    "volume": subset.get("Volume"),
+                })
+                frame = frame.dropna(subset=["close"])
+                _save_prices(frame)
+                all_success.append(ticker)
+                print(f"{prefix} ok ({len(frame)} lignes)")
+            except Exception as exc:
+                print(f"{prefix} ERREUR : {exc}")
+                failed.append(ticker)
 
-    return success, failed
+    return len(all_success), failed
 
 
-# Exemple : garder uniquement les actions >= 1 milliard d'euros/dollars (1_000_000_000)
-# Passe min_market_cap=None pour ne pas filtrer.
-sync_and_download(start_date="2000-01-01", min_market_cap=1_000_000_000)
+if __name__ == "__main__":
+    n_ok, n_failed = sync_and_download()
+    print(f"\n{n_ok} titres synchronises, {len(n_failed)} en echec.")
+    if n_failed:
+        print(n_failed)

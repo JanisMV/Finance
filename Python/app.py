@@ -6,19 +6,22 @@ import plotly.graph_objects as go
 import plotly.express as px
 import warnings
 from pathlib import Path
-from users_database_manager import user_interface
-import watchlist_database_manager as wdb
 import rpo_engine as rpo
 
 
 """
-Ca recharge pas matrice de corrélation après HRP 
-Permettre de tout scroller
-EXTREMEMENT LONG de calculer les métriques sur tout l'historique
+ATTENTION A CAUSE DES 5 ANS LES JEUNES BOITES (Energyvison) SE FONT BZ LE CUL
 
-Afficher moy min max de Matrice de corrélation -> ajouté dans RPO HRP
+Download_data -> a faire au pif des fois
 
-download data pas du tout utilisé!!! -> première fois connexion au user, si c un nouveau jour on redownload les données
+Download_data -> Lent de malade
+
+Crée nouveau score BETA ALPHA EBITDA ROE ect...
+Ajoute une famille Valeur (PER, VE/EBITDA, inversés : moins cher, meilleur score) et une famille Qualité (ROE, marge, dette nette/EBITDA inversée).
+Classe ces indicateurs en percentile par secteur, car une banque et une société tech ne sont pas comparables.
+Exclus ou neutralise les PER négatifs (sociétés en perte) au lieu de leur donner un bon score.
+
+Repenser différemment -> calcul des métriques dans download_data -> on proposera liste de csv qui auront tous dans nosbase de données
 
 Ajout Portfolio
 
@@ -49,32 +52,6 @@ st.set_page_config(
 )
 
 
-def get_current_user_id() -> int | None:
-    """Récupère l'ID de l'utilisateur connecté depuis st.session_state."""
-    for key in ("user_id", "id", "current_user_id"):
-        val = st.session_state.get(key)
-        if isinstance(val, int):
-            return val
-        if isinstance(val, str) and val.isdigit():
-            return int(val)
-
-    for user_key in ("user", "current_user", "utilisateur"):
-        user_obj = st.session_state.get(user_key)
-        if isinstance(user_obj, dict) and "id" in user_obj:
-            return int(user_obj["id"])
-        if hasattr(user_obj, "id"):
-            return int(user_obj.id)
-
-    return None
-
-
-def is_user_connected() -> bool:
-    """Vérifie si l'utilisateur est connecté via la session ou get_current_user_id()."""
-    if st.session_state.get("connected") is True:
-        return True
-    return get_current_user_id() is not None
-
-
 # ==================================================
 # SESSION
 # ==================================================
@@ -88,17 +65,8 @@ if "donnees" not in st.session_state:
 if "types_actifs" not in st.session_state:
     st.session_state.types_actifs = {}
 
-if "afficher_ajout_watchlist" not in st.session_state:
-    st.session_state.afficher_ajout_watchlist = False
-
-if "ticker_a_ajouter" not in st.session_state:
-    st.session_state.ticker_a_ajouter = None
-
 if "derniere_recherche" not in st.session_state:
     st.session_state.derniere_recherche = ""
-
-if "ouvrir_creer_watchlist" not in st.session_state:
-    st.session_state.ouvrir_creer_watchlist = False
 
 # ==================================================
 # TITRE
@@ -116,17 +84,11 @@ with col2:
     )
 
 # ==================================================
-# ONGLETS (Connexion / Inscription obligatoirement en dernier)
+# ==================================================
+# ONGLETS
 # ==================================================
 
-tab_recherche, tab_rpo, tab_watchlists, tab_auth = st.tabs(
-    [
-        "Recherche",
-        "Recherche Portfolio Optimisé",
-        "Watchlists",
-        "Connexion / Inscription"
-    ]
-)
+tab_recherche, tab_rpo = st.tabs(["Recherche", "Recherche Portfolio Optimisé"])
 
 # ==================================================
 # RECHERCHE
@@ -140,7 +102,6 @@ with tab_recherche:
 
     if recherche != st.session_state.derniere_recherche:
         st.session_state.derniere_recherche = recherche
-        st.session_state.afficher_ajout_watchlist = False
 
     if recherche:
         try:
@@ -161,7 +122,6 @@ with tab_recherche:
             selection = st.multiselect("Résultats", list(choix.keys()))
 
             if st.button("Ajouter sélection"):
-                st.session_state.afficher_ajout_watchlist = False
                 for s in selection:
                     ticker = choix[s]
                     if ticker not in st.session_state.tickers:
@@ -204,7 +164,6 @@ with tab_recherche:
     # ==================================================
 
     if st.button("Analyser"):
-        st.session_state.afficher_ajout_watchlist = False
         if len(st.session_state.tickers) == 0:
             st.warning("Ajoute au moins un actif avant de lancer l'analyse.")
         else:
@@ -319,38 +278,40 @@ with tab_recherche:
             barmode="group"
         )
 
+        risk_free_rate = 0.02
+        rf_daily = (1.0 + risk_free_rate) ** (1.0 / 252.0) - 1.0
+
         stats = []
         for ticker, close in donnees.items():
             close = close.dropna()
             returns = close.pct_change().dropna()
+            excess_returns = returns - rf_daily
 
             nb_annees = (close.index[-1] - close.index[0]).days / 365.25
             cagr = (
                 ((close.iloc[-1] / close.iloc[0]) ** (1 / nb_annees)) - 1
             ) * 100 if nb_annees > 0 else 0.0
 
-            volatilite_ann = returns.std() * (252 ** 0.5)
+            vol_daily = returns.std(ddof=1)
+            volatilite_ann = vol_daily * (252 ** 0.5)
             volatilite_pct = volatilite_ann * 100
 
-            rendement_annuel = returns.mean() * 252
             sharpe = (
-                rendement_annuel / volatilite_ann
-                if volatilite_ann != 0 else None
+                (excess_returns.mean() / vol_daily) * (252 ** 0.5)
+                if pd.notna(vol_daily) and vol_daily > 0 else None
             )
 
             cumulative_max = close.cummax()
             drawdown = (close / cumulative_max) - 1
-            max_drawdown = drawdown.min() * 100
+            max_drawdown = drawdown.min() * 100  # reste négatif (ex: -25.40 %)
 
-            downside_returns = returns[returns < 0]
-            if len(downside_returns) > 0:
-                downside_vol = downside_returns.std() * (252 ** 0.5)
-                sortino = (
-                    rendement_annuel / downside_vol
-                    if downside_vol != 0 else None
-                )
-            else:
-                sortino = None
+            # Vrai Sortino : semi-déviation autour de rf_daily sur l'ensemble des N jours
+            downside_diff = np.minimum(0.0, excess_returns)
+            downside_dev_daily = np.sqrt(np.mean(np.square(downside_diff)))
+            sortino = (
+                (excess_returns.mean() / downside_dev_daily) * (252 ** 0.5)
+                if pd.notna(downside_dev_daily) and downside_dev_daily > 0 else None
+            )
 
             calmar = (
                 cagr / abs(max_drawdown)
@@ -366,131 +327,11 @@ with tab_recherche:
                 "Sortino": round(sortino, 2) if sortino is not None else None,
                 "Calmar": round(calmar, 2) if calmar is not None else None
             })
-
+            
         stats_df = pd.DataFrame(stats)
 
         # ==================================================
-        # DASHBOARD + BOUTON AJOUTER A LA WATCHLIST
-        # ==================================================
-
-        dash_titre_col, dash_btn_col = st.columns([6, 2])
-        with dash_titre_col:
-            st.header("Dashboard")
-        with dash_btn_col:
-            st.write("")
-            if st.button("Ajouter à la watchlist", use_container_width=True, key="btn_open_wl"):
-                st.session_state.afficher_ajout_watchlist = not st.session_state.afficher_ajout_watchlist
-
-        if st.session_state.afficher_ajout_watchlist:
-            with st.container(border=True):
-                st.subheader("Ajouter un actif recherché à une watchlist")
-
-                actifs_disponibles = list(
-                    dict.fromkeys(list(donnees.keys()) + st.session_state.tickers)
-                )
-
-                if not actifs_disponibles:
-                    st.info("Aucune action disponible.")
-                else:
-                    st.markdown("**Clique sur une action recherchée :**")
-                    cols_actions = st.columns(min(len(actifs_disponibles), 6))
-                    for idx, tkr in enumerate(actifs_disponibles):
-                        with cols_actions[idx % len(cols_actions)]:
-                            if st.button(tkr, key=f"pick_wl_{tkr}", use_container_width=True):
-                                st.session_state.ticker_a_ajouter = tkr
-
-                    if st.session_state.ticker_a_ajouter not in actifs_disponibles:
-                        st.session_state.ticker_a_ajouter = actifs_disponibles[0]
-
-                    actif_choisi = st.session_state.ticker_a_ajouter
-                    user_id = get_current_user_id()
-
-                    if user_id is None:
-                        st.warning(
-                            "Vous devez être connecté pour ajouter un actif à une watchlist. Rendez-vous dans l'onglet « Connexion / Inscription »."
-                        )
-                    else:
-                        watchlists_user = wdb.get_user_watchlists(user_id)
-                        wl_options = {
-                            f"{w['name']}": w["id"] for w in watchlists_user
-                        }
-                        creer_nouvelle_key = "+ Créer une nouvelle watchlist"
-                        choix_wl_labels = list(wl_options.keys()) + [creer_nouvelle_key]
-
-                        with st.form(key=f"form_add_wl_{actif_choisi}"):
-                            st.markdown(f"**Actif sélectionné : `{actif_choisi}`**")
-
-                            wl_choisie = st.selectbox(
-                                "Watchlist cible",
-                                choix_wl_labels
-                            )
-
-                            nouvelle_wl_nom = st.text_input(
-                                "Nom de la nouvelle watchlist (si création)",
-                                placeholder="Ex. Tech US, ETF Long Terme..."
-                            )
-
-                            nouvelle_wl_desc = st.text_input(
-                                "Description de la nouvelle watchlist (optionnel)",
-                                placeholder="Ex. Suivi trimestriel"
-                            )
-
-                            type_defaut = st.session_state.types_actifs.get(actif_choisi)
-
-                            target_price_input = st.number_input(
-                                "Prix cible / alerte (0 si aucun)",
-                                min_value=0.0,
-                                value=0.0,
-                                step=0.5,
-                                format="%.4f"
-                            )
-
-                            notes_input = st.text_input(
-                                "Note",
-                                placeholder="Ex. Attendre un repli sous 180$"
-                            )
-
-                            submitted = st.form_submit_button("Enregistrer dans la watchlist")
-
-                            if submitted:
-                                try:
-                                    if wl_choisie == creer_nouvelle_key:
-                                        if not nouvelle_wl_nom.strip():
-                                            st.error("Indique un nom pour la nouvelle watchlist.")
-                                        else:
-                                            created = wdb.create_watchlist(
-                                                user_id=user_id,
-                                                name=nouvelle_wl_nom,
-                                                description=nouvelle_wl_desc
-                                            )
-                                            wdb.upsert_watchlist_item(
-                                                watchlist_id=created["id"],
-                                                ticker=actif_choisi,
-                                                asset_type=type_defaut,
-                                                target_price=target_price_input if target_price_input > 0 else None,
-                                                notes=notes_input
-                                            )
-                                            st.session_state.afficher_ajout_watchlist = False
-                                            st.success(
-                                                f"`{actif_choisi}` ajouté à la nouvelle watchlist **{created['name']}**."
-                                            )
-                                            st.rerun()
-                                    else:
-                                        target_wl_id = wl_options[wl_choisie]
-                                        wdb.upsert_watchlist_item(
-                                            watchlist_id=target_wl_id,
-                                            ticker=actif_choisi,
-                                            asset_type=type_defaut,
-                                            target_price=target_price_input if target_price_input > 0 else None,
-                                            notes=notes_input
-                                        )
-                                        st.session_state.afficher_ajout_watchlist = False
-                                        st.success(
-                                            f"`{actif_choisi}` enregistré dans **{wl_choisie}**."
-                                        )
-                                        st.rerun()
-                                except Exception as e:
-                                    st.error(f"Erreur d'enregistrement : {e}")
+        st.header("Dashboard")
 
         if len(donnees) > 1:
             col1, col2 = st.columns(2)
@@ -565,383 +406,309 @@ with tab_rpo:
 
     st.header("Recherche Portfolio Optimisé")
 
-    if not is_user_connected():
-        st.warning(
-            "Vous devez être connecté pour accéder à cette fonctionnalité. "
-            "Rendez-vous dans l'onglet « Connexion / Inscription »."
-        )
-    else:
-        if "rpo_stocks_df" not in st.session_state:
-            st.session_state.rpo_stocks_df = None
-        if "rpo_tickers_filter" not in st.session_state:
-            st.session_state.rpo_tickers_filter = None
-        if "rpo_metrics_df" not in st.session_state:
-            st.session_state.rpo_metrics_df = None
-        if "rpo_rankings" not in st.session_state:
-            st.session_state.rpo_rankings = {}
-        if "rpo_global_df" not in st.session_state:
-            st.session_state.rpo_global_df = None
-        if "rpo_hrp_selected" not in st.session_state:
-            st.session_state.rpo_hrp_selected = None
-        if "rpo_hrp_corr" not in st.session_state:
-            st.session_state.rpo_hrp_corr = None
+    if "rpo_stocks_df" not in st.session_state:
+        st.session_state.rpo_stocks_df = None
+    if "rpo_tickers_filter" not in st.session_state:
+        st.session_state.rpo_tickers_filter = None
+    if "rpo_metrics_df" not in st.session_state:
+        st.session_state.rpo_metrics_df = None
+    if "rpo_rankings" not in st.session_state:
+        st.session_state.rpo_rankings = {}
+    if "rpo_global_df" not in st.session_state:
+        st.session_state.rpo_global_df = None
+    if "rpo_hrp_selected" not in st.session_state:
+        st.session_state.rpo_hrp_selected = None
+    if "rpo_hrp_corr" not in st.session_state:
+        st.session_state.rpo_hrp_corr = None
 
-        # 1. Source des actions (base SQL `stocks` + filtre optionnel CSV/XLSX)
-        st.subheader("1. Univers d'actions (SQL)")
-        st.caption(
-            "Les actions et historiques proviennent directement de la base SQL (`stocks` & `stock_prices`). "
-            "Tu peux aussi importer un fichier `.csv`/`.xlsx` pour filtrer sur un sous-ensemble de tickers."
-        )
+    # 1. Source des actions depuis la base SQL `stocks`
+    st.subheader("1. Univers d'actions (SQL)")
+    st.caption("Les actions et historiques proviennent directement de la base SQL (`stocks` & `stock_prices`).")
 
-        col_src1, col_src2 = st.columns([2, 1])
-        with col_src1:
-            uploaded_stocks = st.file_uploader(
-                "Filtrer via un fichier d'actions (CSV / XLSX, optionnel)",
-                type=["csv", "xlsx", "xls"],
-                key="rpo_file_uploader"
-            )
-        with col_src2:
-            st.write("")
-            st.write("")
-            if st.button("Charger toutes les actions SQL", use_container_width=True, key="btn_rpo_load_sql"):
-                try:
-                    df_sql = rpo.load_stocks_from_db()
-                    st.session_state.rpo_stocks_df = df_sql
-                    st.session_state.rpo_tickers_filter = None
-                    st.success(f"Chargé {len(df_sql)} actions depuis la table `stocks`.")
-                except Exception as e:
-                    st.error(f"Erreur chargement table `stocks` : {e}")
-
-        if st.session_state.rpo_stocks_df is None:
-            try:
-                st.session_state.rpo_stocks_df = rpo.load_stocks_from_db()
-            except Exception as e:
-                st.error(f"Erreur initiale chargement `stocks` : {e}")
-
-        if uploaded_stocks is not None:
-            try:
-                filt = rpo.parse_uploaded_tickers(uploaded_stocks)
-                st.session_state.rpo_tickers_filter = filt
-                if st.session_state.rpo_stocks_df is not None and not st.session_state.rpo_stocks_df.empty:
-                    filtered_df = st.session_state.rpo_stocks_df[
-                        st.session_state.rpo_stocks_df["YahooTicker"].isin(filt)
-                    ]
-                    st.session_state.rpo_stocks_df = filtered_df
-                st.success(f"Filtre appliqué : {len(filt)} tickers depuis « {uploaded_stocks.name} ».")
-            except Exception as e:
-                st.error(f"Erreur import fichier : {e}")
-
-        if st.session_state.rpo_stocks_df is not None:
-            st.dataframe(
-                st.session_state.rpo_stocks_df.head(20),
-                use_container_width=True,
-                hide_index=True
-            )
-
-        # 2. Calcul des métriques depuis `stock_prices` -> `stock_metrics`
-        st.subheader("2. Calcul des métriques (depuis `stock_prices`)")
-        col_m1, col_m2 = st.columns(2)
-        with col_m1:
-            rf_input = st.number_input(
-                "Risk-Free Rate",
-                min_value=0.0,
-                max_value=0.2,
-                value=0.02,
-                step=0.005,
-                key="rpo_rf"
-            )
-        with col_m2:
-            years_metrics_input = st.number_input(
-                "Fenêtre historique max (années, 0 = tout l'historique SQL)",
-                min_value=0,
-                max_value=50,
-                value=0,
-                step=1,
-                key="rpo_metrics_years"
-            )
-
-        if st.button("Calculer les métriques", key="btn_rpo_calc_metrics"):
-            try:
-                with st.spinner("Calcul des métriques depuis la base SQL..."):
-                    df_m, ranks = rpo.run_metrics(
-                        tickers_filter=st.session_state.rpo_tickers_filter,
-                        risk_free_rate=rf_input,
-                        years_history=years_metrics_input if years_metrics_input > 0 else None,
-                        persist_to_db=True
-                    )
-                st.session_state.rpo_metrics_df = df_m
-                st.session_state.rpo_rankings = ranks
-                st.success(f"Métriques calculées et enregistrées pour {len(df_m)} actions.")
-            except Exception as e:
-                st.error(f"Erreur calcul métriques : {e}")
-
-        # 3. Classements individuels par métrique
-        if st.session_state.rpo_rankings:
-            st.subheader("3. Classements par métrique")
-            metric_choice = st.selectbox(
-                "Choisir une métrique à afficher",
-                list(st.session_state.rpo_rankings.keys()),
-                key="rpo_metric_select"
-            )
-            st.dataframe(
-                st.session_state.rpo_rankings[metric_choice],
-                use_container_width=True,
-                hide_index=True
-            )
-
-        # 4. Global Ranking avec curseurs de pondération
-        if st.session_state.rpo_metrics_df is not None and not st.session_state.rpo_metrics_df.empty:
-            st.subheader("4. Classement Global (pondérations)")
-            st.caption("Ajuste les curseurs pour pondérer chaque métrique dans le GlobalScore (`global_rankings`).")
-
-            weights = {}
-            w_cols = st.columns(3)
-            for idx, (m_name, default_w) in enumerate(rpo.DEFAULT_WEIGHTS.items()):
-                with w_cols[idx % 3]:
-                    weights[m_name] = st.slider(
-                        f"Poids {m_name}",
-                        min_value=0.0,
-                        max_value=5.0,
-                        value=float(default_w),
-                        step=0.25,
-                        key=f"rpo_weight_{m_name}"
-                    )
-
-            if st.button("Calculer Global Ranking", key="btn_rpo_global"):
-                try:
-                    with st.spinner("Calcul du classement global..."):
-                        global_df, _ = rpo.run_global_ranking(weights=weights)
-                    st.session_state.rpo_global_df = global_df
-                    st.success("Classement global calculé et sauvegardé en base.")
-                except Exception as e:
-                    st.error(f"Erreur classement global : {e}")
-
-        if st.session_state.rpo_global_df is not None and not st.session_state.rpo_global_df.empty:
-            top_n_display = st.slider(
-                "Nombre d'actions à afficher (Top N)",
-                min_value=5,
-                max_value=min(200, len(st.session_state.rpo_global_df)),
-                value=min(50, len(st.session_state.rpo_global_df)),
-                step=5,
-                key="rpo_top_n_display"
-            )
-            st.dataframe(
-                st.session_state.rpo_global_df.head(top_n_display),
-                use_container_width=True,
-                hide_index=True
-            )
-
-            # 5. Sélection HRP & Matrice de corrélation (Plotly)
-            st.subheader("5. Sélection HRP & Corrélations")
-            col_h1, col_h2, col_h3 = st.columns(3)
-            with col_h1:
-                x_hrp = st.number_input(
-                    "Nombre de titres sélectionnés (x)",
-                    min_value=2,
-                    max_value=150,
-                    value=min(50, top_n_display),
-                    step=1,
-                    key="rpo_hrp_x"
-                )
-            with col_h2:
-                pool_top_n = st.number_input(
-                    "Candidats initiaux (top_n)",
-                    min_value=10,
-                    max_value=1000,
-                    value=min(300, len(st.session_state.rpo_global_df)),
-                    step=10,
-                    key="rpo_hrp_top_n"
-                )
-            with col_h3:
-                years_hist = st.number_input(
-                    "Historique (années)",
-                    min_value=1,
-                    max_value=10,
-                    value=1,
-                    step=1,
-                    key="rpo_hrp_years"
-                )
-
-            if st.button("Lancer HRP", key="btn_rpo_hrp"):
-                try:
-                    with st.spinner("Exécution de hrp_selection sur les données SQL..."):
-                        sel_df, corr_df, _ = rpo.run_hrp(
-                            x=int(x_hrp),
-                            top_n=int(pool_top_n),
-                            years_history=int(years_hist)
-                        )
-                    st.session_state.rpo_hrp_selected = sel_df
-                    st.session_state.rpo_hrp_corr = corr_df
-                    st.success(f"Sélection HRP terminée ({len(sel_df)} titres).")
-                except Exception as e:
-                    st.error(f"Erreur HRP : {e}")
-
-        if st.session_state.rpo_hrp_selected is not None and not st.session_state.rpo_hrp_selected.empty:
-            st.markdown("**Actions sélectionnées par HRP :**")
-            st.dataframe(
-                st.session_state.rpo_hrp_selected,
-                use_container_width=True,
-                hide_index=True
-            )
-
-        if st.session_state.rpo_hrp_corr is not None and not st.session_state.rpo_hrp_corr.empty:
-            corr_matrix = st.session_state.rpo_hrp_corr
-            vals = corr_matrix.to_numpy()
-            if vals.shape[0] > 1:
-                off_diag = vals[~np.eye(vals.shape[0], dtype=bool)]
-                c_min, c_moy, c_max = st.columns(3)
-                c_min.metric("Corrélation min", f"{np.min(off_diag):.3f}")
-                c_moy.metric("Corrélation moyenne", f"{np.mean(off_diag):.3f}")
-                c_max.metric("Corrélation max", f"{np.max(off_diag):.3f}")
-
-            fig_hrp_corr = px.imshow(
-                corr_matrix,
-                text_auto=".2f" if corr_matrix.shape[0] <= 25 else False,
-                color_continuous_scale="RdYlGn",
-                zmin=-1,
-                zmax=1,
-                aspect="auto"
-            )
-            fig_hrp_corr.update_layout(title="Matrice de corrélation (HRP)")
-            st.plotly_chart(fig_hrp_corr, use_container_width=True, key="rpo_hrp_corr_plotly")
-
-# ==================================================
-# WATCHLISTS
-# ==================================================
-
-with tab_watchlists:
-
-    st.header("Watchlists")
-
-    user_id = get_current_user_id()
-
-    if not is_user_connected() or user_id is None:
-        st.warning("Vous devez être connecté pour accéder à vos watchlists. Rendez-vous dans l'onglet « Connexion / Inscription ».")
-    else:
+    if st.button("Charger toutes les actions SQL", use_container_width=True, key="btn_rpo_load_sql"):
         try:
-            watchlists = wdb.get_user_watchlists(user_id)
+            df_sql = rpo.load_stocks_from_db()
+            st.session_state.rpo_stocks_df = df_sql
+            st.session_state.rpo_tickers_filter = None
+            st.success(f"Chargé {len(df_sql)} actions depuis la table `stocks`.")
         except Exception as e:
-            st.error(f"Erreur chargement watchlists : {e}")
-            watchlists = []
+            st.error(f"Erreur chargement table `stocks` : {e}")
 
-        if st.button(
-            "Fermer le formulaire" if st.session_state.ouvrir_creer_watchlist else "+ Créer une nouvelle watchlist",
-            key="btn_toggle_create_wl"
-        ):
-            st.session_state.ouvrir_creer_watchlist = not st.session_state.ouvrir_creer_watchlist
-            st.rerun()
+    if st.session_state.rpo_stocks_df is None:
+        try:
+            st.session_state.rpo_stocks_df = rpo.load_stocks_from_db()
+        except Exception as e:
+            st.error(f"Erreur initiale chargement `stocks` : {e}")
 
-        if st.session_state.ouvrir_creer_watchlist:
-            with st.container(border=True):
-                st.subheader("Nouvelle watchlist")
-                with st.form("form_create_watchlist_tab"):
-                    nom_wl = st.text_input("Nom de la watchlist")
-                    desc_wl = st.text_area("Description (optionnel)")
-                    defaut_wl = st.checkbox("Définir comme watchlist par défaut")
-                    if st.form_submit_button("Créer"):
-                        try:
-                            wdb.create_watchlist(
-                                user_id=user_id,
-                                name=nom_wl,
-                                description=desc_wl,
-                                is_default=defaut_wl
-                            )
-                            st.session_state.ouvrir_creer_watchlist = False
-                            st.success("Watchlist créée.")
-                            st.rerun()
-                        except Exception as e:
-                            st.error(f"Impossible de créer la watchlist : {e}")
+    if st.session_state.rpo_stocks_df is not None:
+        st.caption(f"Total actions chargées : {len(st.session_state.rpo_stocks_df)}")
+        st.dataframe(
+            st.session_state.rpo_stocks_df.head(200),
+            use_container_width=True,
+            hide_index=True
+        )
 
-        if not watchlists:
-            st.info("Tu n'as encore aucune watchlist.")
-        else:
-            wl_map = {
-                f"{w['name']} ({'Défaut' if w['is_default'] else 'Perso'})": w
-                for w in watchlists
-            }
+    # 2. Calcul des métriques depuis `stock_prices` -> `stock_metrics`
+    st.subheader("2. Calcul des métriques (depuis `stock_prices`)")
+    col_m1, col_m2 = st.columns(2)
+    with col_m1:
+        rf_input = st.number_input(
+            "Risk-Free Rate",
+            min_value=0.0,
+            max_value=0.2,
+            value=0.02,
+            step=0.005,
+            key="rpo_rf"
+        )
+    with col_m2:
+        years_metrics_input = st.number_input(
+            "Fenêtre historique (années, fenêtre commune)",
+            min_value=0,
+            max_value=50,
+            value=5,
+            step=1,
+            key="rpo_metrics_years"
+        )
 
-            def on_change_watchlist():
-                st.session_state.ouvrir_creer_watchlist = False
+    if st.button("Calculer les métriques", key="btn_rpo_calc_metrics"):
+        try:
+            with st.spinner("Calcul des métriques depuis la base SQL..."):
+                df_m, ranks = rpo.run_metrics(
+                    tickers_filter=st.session_state.rpo_tickers_filter,
+                    risk_free_rate=rf_input,
+                    years_history=years_metrics_input,
+                    persist_to_db=True
+                )
+            st.session_state.rpo_metrics_df = df_m
+            st.session_state.rpo_rankings = ranks
+            st.success(f"Métriques calculées et enregistrées pour {len(df_m)} actions.")
+        except Exception as e:
+            st.error(f"Erreur calcul métriques : {e}")
 
-            wl_selection_label = st.selectbox(
-                "Sélectionner une watchlist",
-                list(wl_map.keys()),
-                key="select_watchlist_tab",
-                on_change=on_change_watchlist
+    # 3. Classements individuels par métrique
+    if st.session_state.rpo_rankings:
+        st.subheader("3. Classements par métrique")
+        metric_choice = st.selectbox(
+            "Choisir une métrique à afficher",
+            list(st.session_state.rpo_rankings.keys()),
+            key="rpo_metric_select"
+        )
+        st.dataframe(
+            st.session_state.rpo_rankings[metric_choice],
+            use_container_width=True,
+            hide_index=True
+        )
+
+
+    # 4. Configuration explicite des scores et classement global
+    if st.session_state.rpo_metrics_df is not None and not st.session_state.rpo_metrics_df.empty:
+        st.subheader("4. Configuration des scores et classement global")
+        st.caption(
+            "Chaque poids correspond à une métrique précise. Les poids sont normalisés "
+            "automatiquement au calcul : leur somme n'a pas besoin d'être exactement égale à 100."
+        )
+
+        tech_defaults = rpo.DEFAULT_SCORE_WEIGHTS["technical"]
+        risk_defaults = rpo.DEFAULT_SCORE_WEIGHTS["risk"]
+        global_defaults = rpo.DEFAULT_SCORE_WEIGHTS["global"]
+
+        tech_labels = {
+            "RSI": "RSI (dynamique récente)",
+            "MM200Distance": "Distance signée du cours à la MM200",
+            "MM200Slope": "Pente de la MM200 sur 20 séances",
+            "Momentum3M": "Momentum sur 3 mois",
+            "Momentum6M": "Momentum sur 6 mois",
+            "Momentum12_1": "Momentum 12-1 (12 mois, dernier mois exclu)",
+        }
+        risk_labels = {
+            "Volatility": "Volatilité annualisée",
+            "MaxDrawdown": "Gravité du maximum drawdown",
+            "DownsideVolatility": "Volatilité des rendements défavorables",
+            "CVaR95": "CVaR 95 % (perte moyenne dans la queue des 5 % pires séances)",
+        }
+        global_labels = {
+            "CAGR": "CAGR (rendement annualisé)",
+            "Sharpe": "Sharpe (rendement ajusté de la volatilité)",
+            "Sortino": "Sortino (rendement ajusté du risque baissier)",
+            "Calmar": "Calmar (CAGR rapporté au maximum drawdown)",
+            "Momentum3M": "Momentum 3 mois",
+            "Momentum6M": "Momentum 6 mois",
+            "Momentum12_1": "Momentum 12-1 (12 mois, dernier mois exclu)",
+            "RiskScore": "RiskScore (risque financier global, plus bas = meilleur)",
+            "TechnicalHealthScore": "TechnicalHealthScore (santé technique, plus haut = meilleur)",
+            "ValueScore": "ValueScore (PER et VE/EBITDA faibles = meilleur)",
+            "QualityScore": "QualityScore (ROE/marge élevés, dette nette/EBITDA basse)",
+        }
+
+        score_weights = {"technical": {}, "risk": {}, "global": {}}
+
+        with st.form("rpo_score_weights_form"):
+            with st.expander("A. TechnicalHealthScore — pondérations par métrique", expanded=True):
+                st.caption(
+                    "Plus le score est élevé, plus la configuration technique est favorable. "
+                    "Le RSI est évalué de façon non linéaire : une survente ou un surachat extrême "
+                    "n'est pas automatiquement considéré comme positif."
+                )
+                cols = st.columns(2)
+                for idx, (metric, default_weight) in enumerate(tech_defaults.items()):
+                    with cols[idx % 2]:
+                        score_weights["technical"][metric] = st.slider(
+                            tech_labels[metric],
+                            min_value=0, max_value=100, step=5,
+                            value=int(default_weight),
+                            key=f"score_technical_{metric}",
+                            help="Poids relatif de cette métrique dans le TechnicalHealthScore."
+                        )
+
+            with st.expander("B. RiskScore — pondérations par métrique", expanded=True):
+                st.caption(
+                    "Plus le score est élevé, plus le risque historique observé est important. "
+                    "Le classement final valorise donc un RiskScore faible."
+                )
+                cols = st.columns(2)
+                for idx, (metric, default_weight) in enumerate(risk_defaults.items()):
+                    with cols[idx % 2]:
+                        score_weights["risk"][metric] = st.slider(
+                            risk_labels[metric],
+                            min_value=0, max_value=100, step=5,
+                            value=int(default_weight),
+                            key=f"score_risk_{metric}",
+                            help="Poids relatif de cette métrique dans le RiskScore."
+                        )
+
+            with st.expander("C. GlobalScore — pondérations par métrique", expanded=True):
+                st.caption(
+                    "Le GlobalScore combine directement les métriques ci-dessous. "
+                    "Les mesures de risque sont inversées : un risque plus faible améliore le score."
+                )
+                cols = st.columns(2)
+                for idx, (metric, default_weight) in enumerate(global_defaults.items()):
+                    with cols[idx % 2]:
+                        score_weights["global"][metric] = st.slider(
+                            global_labels[metric],
+                            min_value=0, max_value=100, step=5,
+                            value=int(default_weight),
+                            key=f"score_global_{metric}",
+                            help="Poids relatif de cette métrique dans le GlobalScore."
+                        )
+
+            submitted_score_weights = st.form_submit_button(
+                "Calculer le classement avec ces pondérations",
+                type="primary",
+                use_container_width=True
             )
 
-            wl_active = wl_map[wl_selection_label]
-
-            if wl_active.get("description"):
-                st.caption(wl_active["description"])
-
+        if submitted_score_weights:
             try:
-                items = wdb.get_watchlist_items(wl_active["id"])
+                if sum(score_weights["technical"].values()) <= 0:
+                    st.error("Le TechnicalHealthScore doit avoir au moins une métrique pondérée.")
+                elif sum(score_weights["risk"].values()) <= 0:
+                    st.error("Le RiskScore doit avoir au moins une métrique pondérée.")
+                elif sum(score_weights["global"].values()) <= 0:
+                    st.error("Le GlobalScore doit avoir au moins une métrique pondérée.")
+                else:
+                    with st.spinner("Calcul des scores et du classement global..."):
+                        global_df, _ = rpo.run_global_ranking(weights=score_weights)
+                    st.session_state.rpo_global_df = global_df
+                    st.session_state.rpo_score_weights = score_weights
+                    st.success("TechnicalHealthScore, RiskScore et GlobalScore recalculés.")
             except Exception as e:
-                st.error(f"Erreur chargement des actions : {e}")
-                items = []
+                st.error(f"Erreur classement global : {e}")
 
-            st.subheader(f"Actions dans « {wl_active['name']} »")
+        with st.expander("Pondérations par défaut", expanded=False):
+            st.json(rpo.DEFAULT_SCORE_WEIGHTS)
 
-            if not items:
-                st.info("Aucune action dans cette watchlist pour le moment.")
-            else:
-                df_items = pd.DataFrame(
-                    [
-                        {
-                            "ID": it["id"],
-                            "Ticker": it["ticker"],
-                            "Type": it["asset_type"] or "-",
-                            "Prix cible": float(it["target_price"]) if it["target_price"] is not None else None,
-                            "Note": it["notes"] or "-",
-                            "Ajouté le": str(it["added_at"])[:19]
-                        }
-                        for it in items
-                    ]
-                )
+    if st.session_state.rpo_global_df is not None and not st.session_state.rpo_global_df.empty:
+        top_n_display = st.slider(
+            "Nombre d'actions à afficher (Top N)",
+            min_value=5,
+            max_value=min(200, len(st.session_state.rpo_global_df)),
+            value=min(50, len(st.session_state.rpo_global_df)),
+            step=5,
+            key="rpo_top_n_display"
+        )
+        st.dataframe(
+            st.session_state.rpo_global_df.head(top_n_display),
+            use_container_width=True,
+            hide_index=True
+        )
 
-                st.dataframe(
-                    df_items.drop(columns=["ID"]),
-                    use_container_width=True,
-                    hide_index=True
-                )
+        # 5. Sélection HRP & Matrice de corrélation (Plotly)
+        st.subheader("5. Sélection HRP & Corrélations")
+        col_h1, col_h2, col_h3 = st.columns(3)
+        with col_h1:
+            x_hrp = st.number_input(
+                "Nombre de titres sélectionnés (x)",
+                min_value=2,
+                max_value=150,
+                value=min(50, top_n_display),
+                step=1,
+                key="rpo_hrp_x"
+            )
+        with col_h2:
+            pool_top_n = st.number_input(
+                "Candidats initiaux (top_n)",
+                min_value=10,
+                max_value=1000,
+                value=min(300, len(st.session_state.rpo_global_df)),
+                step=10,
+                key="rpo_hrp_top_n"
+            )
+        with col_h3:
+            years_hist = st.number_input(
+                "Historique (années)",
+                min_value=1,
+                max_value=10,
+                value=3,
+                step=1,
+                key="rpo_hrp_years"
+            )
 
-                with st.expander("Retirer une action de cette watchlist"):
-                    item_labels = {
-                        f"{it['ticker']} ({it['asset_type'] or 'N/A'}) - {it['notes'] or 'Sans note'}": it["id"]
-                        for it in items
-                    }
-                    item_to_delete = st.selectbox(
-                        "Action à supprimer",
-                        list(item_labels.keys()),
-                        key="del_item_select"
+        if st.button("Lancer HRP", key="btn_rpo_hrp"):
+            try:
+                st.session_state.rpo_hrp_selected = None
+                st.session_state.rpo_hrp_corr = None
+                with st.spinner("Sélection par clusters sur le snapshot des cours ajustés..."):
+                    sel_df, corr_df, _ = rpo.run_hrp(
+                        x=int(x_hrp),
+                        top_n=int(pool_top_n),
+                        years_history=int(years_hist)
                     )
-                    if st.button("Supprimer l'action", key="btn_del_item"):
-                        try:
-                            wdb.delete_watchlist_item(item_labels[item_to_delete])
-                            st.session_state.ouvrir_creer_watchlist = False
-                            st.success("Action retirée.")
-                            st.rerun()
-                        except Exception as e:
-                            st.error(f"Erreur suppression : {e}")
+                st.session_state.rpo_hrp_selected = sel_df
+                st.session_state.rpo_hrp_corr = corr_df
+                st.success(f"Sélection HRP terminée ({len(sel_df)} titres).")
+            except Exception as e:
+                st.error(f"Erreur HRP : {e}")
 
-            with st.expander("Supprimer cette watchlist"):
-                st.warning(f"Supprimer définitivement « {wl_active['name']} » et toutes ses actions ?")
-                if st.button("Confirmer la suppression", key="btn_del_wl"):
-                    try:
-                        wdb.delete_watchlist(wl_active["id"], user_id)
-                        st.session_state.ouvrir_creer_watchlist = False
-                        st.success("Watchlist supprimée.")
-                        st.rerun()
-                    except Exception as e:
-                        st.error(f"Erreur suppression watchlist : {e}")
+    if st.session_state.rpo_hrp_selected is not None and not st.session_state.rpo_hrp_selected.empty:
+        st.markdown("**Actions sélectionnées par HRP :**")
+        st.dataframe(
+            st.session_state.rpo_hrp_selected,
+            use_container_width=True,
+            hide_index=True
+        )
 
-# ==================================================
-# CONNEXION / INSCRIPTION (DERNIER ONGLET)
-# ==================================================
+    if st.session_state.rpo_hrp_corr is not None and not st.session_state.rpo_hrp_corr.empty:
+        corr_matrix = st.session_state.rpo_hrp_corr
+        vals = corr_matrix.to_numpy()
+        if vals.shape[0] > 1:
+            off_diag = vals[~np.eye(vals.shape[0], dtype=bool)]
+            c_min, c_moy, c_max = st.columns(3)
+            c_min.metric("Corrélation min", f"{np.min(off_diag):.3f}")
+            c_moy.metric("Corrélation moyenne", f"{np.mean(off_diag):.3f}")
+            c_max.metric("Corrélation max", f"{np.max(off_diag):.3f}")
 
-with tab_auth:
-
-    st.header("Connexion / Inscription")
-    connected = user_interface()
-    st.session_state.connected = bool(connected)
+        fig_hrp_corr = px.imshow(
+            corr_matrix,
+            text_auto=".2f" if corr_matrix.shape[0] <= 25 else False,
+            color_continuous_scale="RdYlGn",
+            zmin=-1,
+            zmax=1,
+            aspect="auto"
+        )
+        fig_hrp_corr.update_layout(title="Matrice de corrélation (HRP)")
+        st.plotly_chart(fig_hrp_corr, use_container_width=True, key="rpo_hrp_corr_plotly")
+        st.caption(
+            f"Dimensions : {corr_matrix.shape[0]}x{corr_matrix.shape[1]} | "
+            f"Premiers tickers : {', '.join(map(str, corr_matrix.index[:5]))}"
+        )
