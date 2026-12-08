@@ -12,22 +12,24 @@ import rpo_engine as rpo
 """
 ATTENTION A CAUSE DES 5 ANS LES JEUNES BOITES (Energyvison) SE FONT BZ LE CUL
 
-Download_data -> a faire au pif des fois
+ATTENTION LES MOMENTUMS SONT COMPTEES DEUX FOIS !
 
-Download_data -> Lent de malade
+Verifier que les métriques sont bien juste récupérées depuis SQL et que tout nest pas calculé sur place hein...
 
 Crée nouveau score BETA ALPHA EBITDA ROE ect...
 Exclus ou neutralise les PER négatifs (sociétés en perte) au lieu de leur donner un bon score.
 
-Repenser différemment -> calcul des métriques dans download_data -> on proposera liste de csv qui auront tous dans nosbase de données
+afficher toutes les stats moyennes du portfolio (et RPO)
 
-Ajout Portfolio
+Système de pondérations malfonctionnel !!
+
+Ajouter des infos types secteurs et tout dans le RPO final
+
+Ajout Portfolio tah NextWise Sah
 
 Markowitz et Hierarchical Risk Parity -> comprendre (on utilise HRP)
 
 Réflechir à quand est ce qu'on change les investissements ?
-
-Selection de compo portfolio puis sauvegarde
 
 Benchmark MSCI World
 
@@ -36,8 +38,6 @@ notamment, via les matrices de corrélations, le nombre/les proportions en fonct
 |||||||||||||||||||||||||| backtest sur n'importe quelle date et comparer benchmark MSCI World
 
 Backtest h24 avec les portfolios
-
-afficher toutes les stats moyennes du portfolio (et RPO)
 """
 
 BASE_DIR = Path(__file__).parent
@@ -88,7 +88,10 @@ with col2:
 # ONGLETS
 # ==================================================
 
-tab_recherche, tab_rpo = st.tabs(["Recherche", "Recherche Portfolio Optimisé"])
+# Remplacer la ligne des onglets existante par :
+tab_recherche, tab_rpo = st.tabs([
+    "Recherche", "Recherche Portfolio Optimisé"
+])
 
 # ==================================================
 # RECHERCHE
