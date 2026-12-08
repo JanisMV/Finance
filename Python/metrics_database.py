@@ -18,7 +18,7 @@ def save_metrics(df: pd.DataFrame):
     rows = [tuple(None if c not in r or pd.isna(r[c]) else float(r[c]) if c not in ("Ticker", "Name") else r[c] for c in source_columns) for r in df.to_dict("records")]
     updates = ",".join(f"{c}=EXCLUDED.{c}" for c in db_cols if c != "ticker") + ",updated_at=NOW()"
     sql = f"INSERT INTO stock_metrics ({','.join(db_cols)},updated_at) VALUES %s ON CONFLICT(ticker) DO UPDATE SET {updates}"
-    template = "(" + ",".join(["%s"]*len(columns)) + ",NOW())"
+    template = "(" + ",".join(["%s"] * len(source_columns)) + ",NOW())"
     from psycopg2.extras import execute_values
     with get_connection() as conn, conn.cursor() as cur:
         execute_values(cur, sql, rows, template=template)

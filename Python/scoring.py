@@ -2,7 +2,7 @@
 from __future__ import annotations
 import numpy as np
 import pandas as pd
-DEFAULT_SCORE_WEIGHTS={"technical":{"RSI":20,"MM200Distance":25,"MM200Slope":20,"Momentum3M":15,"Momentum6M":10,"Momentum12_1":10},"risk":{"Volatility":25,"MaxDrawdown":30,"DownsideVolatility":20,"CVaR95":25},"global":{"CAGR":16,"Sharpe":12,"Sortino":12,"Calmar":8,"Momentum3M":8,"Momentum6M":4,"Momentum12_1":4,"RiskScore":8,"TechnicalHealthScore":8,"ValueScore":10,"QualityScore":10}}
+DEFAULT_SCORE_WEIGHTS={"technical":{"RSI":20,"MM200Distance":25,"MM200Slope":20,"Momentum3M":15,"Momentum6M":10,"Momentum12_1":10},"risk":{"Volatility":25,"MaxDrawdown":30,"DownsideVolatility":20,"CVaR95":25},"value":{"PER":50,"EV_EBITDA":50},"quality":{"ROE":30,"ProfitMargin":30,"NetDebtToEbitda":30},"global":{"CAGR":16,"Sharpe":12,"Sortino":12,"Calmar":8,"Momentum3M":8,"Momentum6M":4,"Momentum12_1":4,"RiskScore":8,"TechnicalHealthScore":8,"ValueScore":10,"QualityScore":10}}
 
 def normalize_weights(weights=None):
     if weights is None:return {k:v.copy() for k,v in DEFAULT_SCORE_WEIGHTS.items()}
@@ -33,7 +33,11 @@ def _mm200_slope_health(s):return _interp(s,[-10,-5,0,5,10],[0,25,50,75,100])
 def _momentum_health(s):return _interp(s,[-30,-15,0,15,30],[0,25,50,75,100])
 
 def apply_scores(df,weights=None):
-    """Ajoute TechnicalHealthScore, RiskScore et les scores Value/Quality en percentiles."""
+    """Ajoute les scores techniques/risque/valeur/qualité et leur couverture.
+
+    La couverture de chaque score est la part de ses poids configurés
+    correspondant à des composantes disponibles pour une ligne.
+    """
     if df.empty:return df.copy()
     cfg=normalize_weights(weights);out=df.copy();tech=pd.DataFrame(index=out.index)
     for m,fn in [("RSI",_rsi_health),("MM200Distance",_mm200_distance_health),("MM200Slope",_mm200_slope_health),("Momentum3M",_momentum_health),("Momentum6M",_momentum_health),("Momentum12_1",_momentum_health)]:
@@ -49,19 +53,28 @@ def apply_scores(df,weights=None):
     ebitda=pd.to_numeric(out.get("EBITDA",pd.Series(np.nan,index=out.index)),errors="coerce")
     ev=ev.where((ev>0)&(ebitda>0))
     value=pd.DataFrame({"PER":_oriented_percentile(per,False),"EV_EBITDA":_oriented_percentile(ev,False)},index=out.index)
-    out["ValueScore"]=_weighted_average(value,{"PER":1,"EV_EBITDA":1})
+    out["ValueScore"]=_weighted_average(value,cfg["value"])
     roe=pd.to_numeric(out.get("ReturnOnEquity",pd.Series(np.nan,index=out.index)),errors="coerce")
     margin=pd.to_numeric(out.get("ProfitMargin",pd.Series(np.nan,index=out.index)),errors="coerce")
     leverage=pd.to_numeric(out.get("NetDebtToEbitda",pd.Series(np.nan,index=out.index)),errors="coerce")
     quality=pd.DataFrame({"ROE":_oriented_percentile(roe),"ProfitMargin":_oriented_percentile(margin),"NetDebtToEbitda":_oriented_percentile(leverage,False)},index=out.index)
-    out["QualityScore"]=_weighted_average(quality,{"ROE":1,"ProfitMargin":1,"NetDebtToEbitda":1})
+    out["QualityScore"]=_weighted_average(quality,cfg["quality"])
     for name,frame,pillar in [("TechnicalScoreCoverage",tech,"technical"),("RiskScoreCoverage",risk,"risk")]:
         w=cfg[pillar];out[name]=sum(w[m]*frame[m].notna() for m in w if m in frame)/sum(w.values())*100
-    out["ValueScoreCoverage"]=value.notna().mean(axis=1)*100;out["QualityScoreCoverage"]=quality.notna().mean(axis=1)*100
+    for name,frame,pillar in [("ValueScoreCoverage",value,"value"),("QualityScoreCoverage",quality,"quality")]:
+        w=cfg[pillar];total=sum(w.values())
+        out[name]=sum(w[m]*frame[m].notna() for m in w if m in frame)/total*100
     return out
 
 def coverage_for_global(inputs,weights):
-    total=sum(weights.values());return sum(w*inputs[m].notna() for m,w in weights.items() if m in inputs)/total*100 if total>0 else pd.Series(np.nan,index=inputs.index)
+    """Part (en %) du poids GlobalScore couvert par des percentiles disponibles.
+
+    Le dénominateur inclut tous les poids configurés, y compris ceux dont la
+    métrique est absente; le score lui-même est recalculé sur les entrées
+    disponibles et renormalisé par _weighted_average.
+    """
+    total=sum(weights.values())
+    return sum(w*inputs[m].notna() for m,w in weights.items() if m in inputs)/total*100 if total>0 else pd.Series(np.nan,index=inputs.index)
 
 def add_global_score(df,weights=None):
     if df.empty:return df.copy()
@@ -72,6 +85,8 @@ def add_global_score(df,weights=None):
     inputs=pd.DataFrame(index=out.index)
     for m in cfg["global"]:
         if f"{m}_Pct" in out:inputs[m]=out[f"{m}_Pct"]
+    # ValueScore/QualityScore_Pct sont explicitement inclus dans inputs et
+    # pondérés ici selon les poids GlobalScore transmis par l'appelant.
     out["GlobalScore"]=_weighted_average(inputs,cfg["global"]);out["GlobalScoreCoverage"]=coverage_for_global(inputs,cfg["global"])
     out=out.sort_values("GlobalScore",ascending=False,na_position="last").reset_index(drop=True);out["Rank"]=np.arange(1,len(out)+1)
     return out

@@ -17,8 +17,6 @@ Download_data -> a faire au pif des fois
 Download_data -> Lent de malade
 
 Crée nouveau score BETA ALPHA EBITDA ROE ect...
-Ajoute une famille Valeur (PER, VE/EBITDA, inversés : moins cher, meilleur score) et une famille Qualité (ROE, marge, dette nette/EBITDA inversée).
-Classe ces indicateurs en percentile par secteur, car une banque et une société tech ne sont pas comparables.
 Exclus ou neutralise les PER négatifs (sociétés en perte) au lieu de leur donner un bon score.
 
 Repenser différemment -> calcul des métriques dans download_data -> on proposera liste de csv qui auront tous dans nosbase de données
@@ -38,6 +36,8 @@ notamment, via les matrices de corrélations, le nombre/les proportions en fonct
 |||||||||||||||||||||||||| backtest sur n'importe quelle date et comparer benchmark MSCI World
 
 Backtest h24 avec les portfolios
+
+afficher toutes les stats moyennes du portfolio (et RPO)
 """
 
 BASE_DIR = Path(__file__).parent
@@ -505,11 +505,18 @@ with tab_rpo:
         st.subheader("4. Configuration des scores et classement global")
         st.caption(
             "Chaque poids correspond à une métrique précise. Les poids sont normalisés "
-            "automatiquement au calcul : leur somme n'a pas besoin d'être exactement égale à 100."
+            "automatiquement au calcul : leur somme n'a pas besoin d'être exactement égale à 100. "
+            "Les composantes de ValueScore et QualityScore sont réglables séparément ci-dessous; leurs scores restent aussi pondérables dans le GlobalScore."
+        )
+        st.caption(
+            "Les colonnes *Coverage indiquent, pour chaque score, la part pondérée des composantes disponibles; le GlobalScore est recalculé "
+            "sur les métriques disponibles et renormalisé pour chaque action."
         )
 
         tech_defaults = rpo.DEFAULT_SCORE_WEIGHTS["technical"]
         risk_defaults = rpo.DEFAULT_SCORE_WEIGHTS["risk"]
+        value_defaults = rpo.DEFAULT_SCORE_WEIGHTS["value"]
+        quality_defaults = rpo.DEFAULT_SCORE_WEIGHTS["quality"]
         global_defaults = rpo.DEFAULT_SCORE_WEIGHTS["global"]
 
         tech_labels = {
@@ -526,6 +533,15 @@ with tab_rpo:
             "DownsideVolatility": "Volatilité des rendements défavorables",
             "CVaR95": "CVaR 95 % (perte moyenne dans la queue des 5 % pires séances)",
         }
+        value_labels = {
+            "PER": "PER (plus faible = meilleur)",
+            "EV_EBITDA": "VE/EBITDA (plus faible = meilleur)",
+        }
+        quality_labels = {
+            "ROE": "ROE (plus élevé = meilleur)",
+            "ProfitMargin": "Marge nette (plus élevée = meilleure)",
+            "NetDebtToEbitda": "Dette nette/EBITDA (plus faible = meilleur)",
+        }
         global_labels = {
             "CAGR": "CAGR (rendement annualisé)",
             "Sharpe": "Sharpe (rendement ajusté de la volatilité)",
@@ -540,7 +556,39 @@ with tab_rpo:
             "QualityScore": "QualityScore (ROE/marge élevés, dette nette/EBITDA basse)",
         }
 
-        score_weights = {"technical": {}, "risk": {}, "global": {}}
+        # Le dernier réglage validé est mémorisé dans la session Streamlit.
+        # Initialiser les clés des widgets une seule fois permet aussi de restaurer
+        # ces réglages après un rerun, sans stockage global en base de données.
+        if "rpo_score_weights" not in st.session_state:
+            st.session_state.rpo_score_weights = {
+                pillar: defaults.copy()
+                for pillar, defaults in rpo.DEFAULT_SCORE_WEIGHTS.items()
+            }
+        for pillar, defaults in rpo.DEFAULT_SCORE_WEIGHTS.items():
+            for metric, default_weight in defaults.items():
+                widget_key = f"score_{pillar}_{metric}"
+                if widget_key not in st.session_state:
+                    st.session_state[widget_key] = int(
+                        st.session_state.rpo_score_weights[pillar].get(metric, default_weight)
+                    )
+
+        reset_col, _ = st.columns([1, 4])
+        with reset_col:
+            reset_weights = st.button(
+                "Réinitialiser aux pondérations par défaut",
+                key="rpo_reset_score_weights",
+                help="Restaure les poids par défaut pour le prochain calcul.",
+            )
+        if reset_weights:
+            st.session_state.rpo_score_weights = {
+                pillar: defaults.copy()
+                for pillar, defaults in rpo.DEFAULT_SCORE_WEIGHTS.items()
+            }
+            for pillar, defaults in rpo.DEFAULT_SCORE_WEIGHTS.items():
+                for metric, default_weight in defaults.items():
+                    st.session_state[f"score_{pillar}_{metric}"] = int(default_weight)
+
+        score_weights = {"technical": {}, "risk": {}, "value": {}, "quality": {}, "global": {}}
 
         with st.form("rpo_score_weights_form"):
             with st.expander("A. TechnicalHealthScore — pondérations par métrique", expanded=True):
@@ -555,7 +603,6 @@ with tab_rpo:
                         score_weights["technical"][metric] = st.slider(
                             tech_labels[metric],
                             min_value=0, max_value=100, step=5,
-                            value=int(default_weight),
                             key=f"score_technical_{metric}",
                             help="Poids relatif de cette métrique dans le TechnicalHealthScore."
                         )
@@ -571,12 +618,35 @@ with tab_rpo:
                         score_weights["risk"][metric] = st.slider(
                             risk_labels[metric],
                             min_value=0, max_value=100, step=5,
-                            value=int(default_weight),
                             key=f"score_risk_{metric}",
                             help="Poids relatif de cette métrique dans le RiskScore."
                         )
 
-            with st.expander("C. GlobalScore — pondérations par métrique", expanded=True):
+            with st.expander("C. Value Score — pondérations par composante", expanded=True):
+                st.caption("Les composantes sont converties en percentiles, PER et VE/EBITDA inversés : une valorisation plus faible améliore le score.")
+                cols = st.columns(2)
+                for idx, (metric, default_weight) in enumerate(value_defaults.items()):
+                    with cols[idx % 2]:
+                        score_weights["value"][metric] = st.slider(
+                            value_labels[metric],
+                            min_value=0, max_value=100, step=5,
+                            key=f"score_value_{metric}",
+                            help="Poids relatif de cette composante dans le ValueScore."
+                        )
+
+            with st.expander("D. Quality Score — pondérations par composante", expanded=True):
+                st.caption("Les composantes sont converties en percentiles; dette nette/EBITDA est inversée, donc une valeur plus faible améliore le score.")
+                cols = st.columns(2)
+                for idx, (metric, default_weight) in enumerate(quality_defaults.items()):
+                    with cols[idx % 2]:
+                        score_weights["quality"][metric] = st.slider(
+                            quality_labels[metric],
+                            min_value=0, max_value=100, step=5,
+                            key=f"score_quality_{metric}",
+                            help="Poids relatif de cette composante dans le QualityScore."
+                        )
+
+            with st.expander("E. GlobalScore — pondérations par métrique", expanded=True):
                 st.caption(
                     "Le GlobalScore combine directement les métriques ci-dessous. "
                     "Les mesures de risque sont inversées : un risque plus faible améliore le score."
@@ -587,7 +657,6 @@ with tab_rpo:
                         score_weights["global"][metric] = st.slider(
                             global_labels[metric],
                             min_value=0, max_value=100, step=5,
-                            value=int(default_weight),
                             key=f"score_global_{metric}",
                             help="Poids relatif de cette métrique dans le GlobalScore."
                         )
@@ -604,6 +673,10 @@ with tab_rpo:
                     st.error("Le TechnicalHealthScore doit avoir au moins une métrique pondérée.")
                 elif sum(score_weights["risk"].values()) <= 0:
                     st.error("Le RiskScore doit avoir au moins une métrique pondérée.")
+                elif sum(score_weights["value"].values()) <= 0:
+                    st.error("Le ValueScore doit avoir au moins une composante pondérée.")
+                elif sum(score_weights["quality"].values()) <= 0:
+                    st.error("Le QualityScore doit avoir au moins une composante pondérée.")
                 elif sum(score_weights["global"].values()) <= 0:
                     st.error("Le GlobalScore doit avoir au moins une métrique pondérée.")
                 else:
@@ -611,7 +684,7 @@ with tab_rpo:
                         global_df, _ = rpo.run_global_ranking(weights=score_weights)
                     st.session_state.rpo_global_df = global_df
                     st.session_state.rpo_score_weights = score_weights
-                    st.success("TechnicalHealthScore, RiskScore et GlobalScore recalculés.")
+                    st.success("TechnicalHealthScore, RiskScore, ValueScore, QualityScore et GlobalScore recalculés.")
             except Exception as e:
                 st.error(f"Erreur classement global : {e}")
 
