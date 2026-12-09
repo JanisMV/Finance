@@ -10,38 +10,24 @@ import rpo_engine as rpo
 
 
 """
+Anki
+
 ATTENTION A CAUSE DES 5 ANS LES JEUNES BOITES (Energyvison) SE FONT BZ LE CUL
-
-ATTENTION LES MOMENTUMS SONT COMPTEES DEUX FOIS !
-
-Verifier que les métriques sont bien juste récupérées depuis SQL et que tout nest pas calculé sur place hein...
 
 Crée nouveau score BETA ALPHA EBITDA ROE ect...
 Exclus ou neutralise les PER négatifs (sociétés en perte) au lieu de leur donner un bon score.
 
-afficher toutes les stats moyennes du portfolio (et RPO)
+Markowitz et Hierarchical Risk Parity -> comprendre (on utilise HRP mais en version un peu pté)
 
-Système de pondérations malfonctionnel !!
-
-Ajouter des infos types secteurs et tout dans le RPO final
-
-Ajout Portfolio tah NextWise Sah
-
-Markowitz et Hierarchical Risk Parity -> comprendre (on utilise HRP)
-
-Réflechir à quand est ce qu'on change les investissements ?
-
-Benchmark MSCI World
+Réflechir à quand est ce qu'on change les investissements ? Toutes les semaines ? Si cest positif ? Bizarre...
 
 MONTECARLO -> aussi sur les coefficients de calcul du globalscore
 notamment, via les matrices de corrélations, le nombre/les proportions en fonction du classement et des plus independantes
-|||||||||||||||||||||||||| backtest sur n'importe quelle date et comparer benchmark MSCI World
-
-Backtest h24 avec les portfolios
+backtest sur n'importe quelle date et comparer un benchmark
 """
 
 BASE_DIR = Path(__file__).parent
-LOGO = BASE_DIR / "Designer.png"
+LOGO = BASE_DIR / "LOGO.png"
 
 warnings.filterwarnings("ignore")
 
@@ -179,11 +165,37 @@ with tab_recherche:
                     data = yf.download(
                         ticker,
                         period=f"{annees}y",
-                        auto_adjust=True,
+                        auto_adjust=False,
                         progress=False
                     )
                     if not data.empty:
-                        donnees[ticker] = data["Close"].squeeze()
+                        if isinstance(data.columns, pd.MultiIndex):
+                            adj_level = next(
+                                (level for level in range(data.columns.nlevels)
+                                 if "Adj Close" in data.columns.get_level_values(level)),
+                                None,
+                            )
+                            close_level = next(
+                                (level for level in range(data.columns.nlevels)
+                                 if "Close" in data.columns.get_level_values(level)),
+                                None,
+                            )
+                            adjusted = (data.xs("Adj Close", axis=1, level=adj_level).squeeze()
+                                        if adj_level is not None else None)
+                            raw_close = (data.xs("Close", axis=1, level=close_level).squeeze()
+                                         if close_level is not None else None)
+                        else:
+                            adjusted = data["Adj Close"] if "Adj Close" in data.columns else None
+                            raw_close = data["Close"] if "Close" in data.columns else None
+                        prices = adjusted if adjusted is not None else raw_close
+                        if prices is not None:
+                            if isinstance(prices, pd.DataFrame):
+                                prices = prices.iloc[:, 0]
+                            if adjusted is not None and raw_close is not None:
+                                if isinstance(raw_close, pd.DataFrame):
+                                    raw_close = raw_close.iloc[:, 0]
+                                prices = prices.combine_first(raw_close)
+                            donnees[ticker] = prices.squeeze()
                 except Exception:
                     pass
 
@@ -451,8 +463,8 @@ with tab_rpo:
             hide_index=True
         )
 
-    # 2. Calcul des métriques depuis `stock_prices` -> `stock_metrics`
-    st.subheader("2. Calcul des métriques (depuis `stock_prices`)")
+    # 2. Calcul des métriques directement depuis les cours de stock_prices
+    st.subheader("2. Calcul des métriques à la volée (depuis `stock_prices`)")
     col_m1, col_m2 = st.columns(2)
     with col_m1:
         rf_input = st.number_input(
@@ -479,12 +491,11 @@ with tab_rpo:
                 df_m, ranks = rpo.run_metrics(
                     tickers_filter=st.session_state.rpo_tickers_filter,
                     risk_free_rate=rf_input,
-                    years_history=years_metrics_input,
-                    persist_to_db=True
+                    years_history=years_metrics_input
                 )
             st.session_state.rpo_metrics_df = df_m
             st.session_state.rpo_rankings = ranks
-            st.success(f"Métriques calculées et enregistrées pour {len(df_m)} actions.")
+            st.success(f"Métriques calculées à la volée pour {len(df_m)} actions.")
         except Exception as e:
             st.error(f"Erreur calcul métriques : {e}")
 
@@ -507,8 +518,8 @@ with tab_rpo:
     if st.session_state.rpo_metrics_df is not None and not st.session_state.rpo_metrics_df.empty:
         st.subheader("4. Configuration des scores et classement global")
         st.caption(
-            "Chaque poids correspond à une métrique précise. Les poids sont normalisés "
-            "automatiquement au calcul : leur somme n'a pas besoin d'être exactement égale à 100. "
+            "Chaque poids correspond à une métrique précise. La somme des poids de chaque score "
+            "doit être égale à 100 (tolérance aux arrondis flottants). "
             "Les composantes de ValueScore et QualityScore sont réglables séparément ci-dessous; leurs scores restent aussi pondérables dans le GlobalScore."
         )
         st.caption(
@@ -550,9 +561,6 @@ with tab_rpo:
             "Sharpe": "Sharpe (rendement ajusté de la volatilité)",
             "Sortino": "Sortino (rendement ajusté du risque baissier)",
             "Calmar": "Calmar (CAGR rapporté au maximum drawdown)",
-            "Momentum3M": "Momentum 3 mois",
-            "Momentum6M": "Momentum 6 mois",
-            "Momentum12_1": "Momentum 12-1 (12 mois, dernier mois exclu)",
             "RiskScore": "RiskScore (risque financier global, plus bas = meilleur)",
             "TechnicalHealthScore": "TechnicalHealthScore (santé technique, plus haut = meilleur)",
             "ValueScore": "ValueScore (PER et VE/EBITDA faibles = meilleur)",
@@ -671,6 +679,18 @@ with tab_rpo:
             )
 
         if submitted_score_weights:
+            invalid_weight_sums = {
+                pillar: sum(values.values())
+                for pillar, values in score_weights.items()
+                if not np.isclose(sum(values.values()), 100.0, rtol=0.0, atol=1e-6)
+            }
+            if invalid_weight_sums:
+                for pillar, total_weight in invalid_weight_sums.items():
+                    st.error(
+                        f"La somme des poids {pillar} doit être égale à 100 "
+                        f"(somme actuelle : {total_weight:g}). Ajustez les curseurs avant de calculer."
+                    )
+                st.stop()
             try:
                 if sum(score_weights["technical"].values()) <= 0:
                     st.error("Le TechnicalHealthScore doit avoir au moins une métrique pondérée.")
@@ -758,21 +778,61 @@ with tab_rpo:
 
     if st.session_state.rpo_hrp_selected is not None and not st.session_state.rpo_hrp_selected.empty:
         st.markdown("**Actions sélectionnées par HRP :**")
+        selected_display = st.session_state.rpo_hrp_selected.copy()
+        stocks_metadata = st.session_state.rpo_stocks_df
+        if stocks_metadata is not None and {"YahooTicker", "sector", "industry"}.issubset(stocks_metadata.columns):
+            metadata = (
+                stocks_metadata[["YahooTicker", "sector", "industry"]]
+                .rename(columns={"YahooTicker": "Ticker", "sector": "Sector", "industry": "Industry"})
+                .drop_duplicates(subset="Ticker")
+            )
+            selected_display = selected_display.drop(
+                columns=["Sector", "Industry"], errors="ignore"
+            ).merge(metadata, on="Ticker", how="left")
+            first_columns = [c for c in ["Ticker", "Name", "Sector", "Industry"] if c in selected_display]
+            selected_display = selected_display[first_columns + [
+                c for c in selected_display.columns if c not in first_columns
+            ]]
         st.dataframe(
-            st.session_state.rpo_hrp_selected,
+            selected_display,
             use_container_width=True,
             hide_index=True
         )
+
+        raw_metric_columns = [
+            "CAGR", "Volatility", "Sharpe", "Sortino", "Calmar", "MaxDrawdown",
+            "Momentum3M", "Momentum6M", "Momentum12_1", "RSI", "MM200Distance",
+            "MM200Slope", "DownsideVolatility", "CVaR95", "TrailingPE",
+            "EnterpriseToEbitda", "ReturnOnEquity", "ProfitMargin", "TotalDebt",
+            "TotalCash", "EBITDA", "NetDebtToEbitda",
+        ]
+        available_metrics = [c for c in raw_metric_columns if c in st.session_state.rpo_hrp_selected.columns]
+        if available_metrics:
+            raw_metrics = st.session_state.rpo_hrp_selected[available_metrics].apply(
+                pd.to_numeric, errors="coerce"
+            )
+            basket_stats = pd.DataFrame({
+                "Métrique": available_metrics,
+                "Moyenne": raw_metrics.mean().to_numpy(),
+                "Médiane": raw_metrics.median().to_numpy(),
+                "Minimum": raw_metrics.min().to_numpy(),
+                "Maximum": raw_metrics.max().to_numpy(),
+            })
+            st.subheader("Statistiques des métriques brutes du panier HRP")
+            st.dataframe(basket_stats, use_container_width=True, hide_index=True)
 
     if st.session_state.rpo_hrp_corr is not None and not st.session_state.rpo_hrp_corr.empty:
         corr_matrix = st.session_state.rpo_hrp_corr
         vals = corr_matrix.to_numpy()
         if vals.shape[0] > 1:
             off_diag = vals[~np.eye(vals.shape[0], dtype=bool)]
-            c_min, c_moy, c_max = st.columns(3)
-            c_min.metric("Corrélation min", f"{np.min(off_diag):.3f}")
-            c_moy.metric("Corrélation moyenne", f"{np.mean(off_diag):.3f}")
-            c_max.metric("Corrélation max", f"{np.max(off_diag):.3f}")
+            off_diag = off_diag[np.isfinite(off_diag)]
+            if off_diag.size:
+                c_min, c_moy, c_median, c_max = st.columns(4)
+                c_min.metric("Corrélation min", f"{np.min(off_diag):.3f}")
+                c_moy.metric("Corrélation moyenne", f"{np.mean(off_diag):.3f}")
+                c_median.metric("Corrélation médiane (hors diagonale)", f"{np.median(off_diag):.3f}")
+                c_max.metric("Corrélation max", f"{np.max(off_diag):.3f}")
 
         fig_hrp_corr = px.imshow(
             corr_matrix,

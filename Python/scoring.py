@@ -2,7 +2,7 @@
 from __future__ import annotations
 import numpy as np
 import pandas as pd
-DEFAULT_SCORE_WEIGHTS={"technical":{"RSI":20,"MM200Distance":25,"MM200Slope":20,"Momentum3M":15,"Momentum6M":10,"Momentum12_1":10},"risk":{"Volatility":25,"MaxDrawdown":30,"DownsideVolatility":20,"CVaR95":25},"value":{"PER":50,"EV_EBITDA":50},"quality":{"ROE":30,"ProfitMargin":30,"NetDebtToEbitda":30},"global":{"CAGR":16,"Sharpe":12,"Sortino":12,"Calmar":8,"Momentum3M":8,"Momentum6M":4,"Momentum12_1":4,"RiskScore":8,"TechnicalHealthScore":8,"ValueScore":10,"QualityScore":10}}
+DEFAULT_SCORE_WEIGHTS={"technical":{"RSI":20,"MM200Distance":25,"MM200Slope":20,"Momentum3M":15,"Momentum6M":10,"Momentum12_1":10},"risk":{"Volatility":25,"MaxDrawdown":30,"DownsideVolatility":20,"CVaR95":25},"value":{"PER":50,"EV_EBITDA":50},"quality":{"ROE":34,"ProfitMargin":33,"NetDebtToEbitda":33},"global":{"CAGR":19,"Sharpe":14,"Sortino":14,"Calmar":10,"RiskScore":10,"TechnicalHealthScore":10,"ValueScore":12,"QualityScore":11}}
 
 def normalize_weights(weights=None):
     if weights is None:return {k:v.copy() for k,v in DEFAULT_SCORE_WEIGHTS.items()}
@@ -12,6 +12,8 @@ def normalize_weights(weights=None):
         values=weights[pillar]
         if not isinstance(values,dict) or set(values)!=set(defaults):raise ValueError(f"Poids {pillar}: métriques requises {list(defaults)}.")
         if any(not np.isfinite(float(w)) or float(w)<0 for w in values.values()) or sum(float(w) for w in values.values())<=0:raise ValueError(f"Poids {pillar} invalides.")
+        total=sum(float(w) for w in values.values())
+        if not np.isclose(total,100.0,rtol=0.0,atol=1e-6):raise ValueError(f"Poids {pillar}: la somme doit être égale à 100 (somme actuelle : {total:g}).")
         out[pillar]={k:float(v) for k,v in values.items()}
     return out
 
@@ -79,7 +81,7 @@ def coverage_for_global(inputs,weights):
 def add_global_score(df,weights=None):
     if df.empty:return df.copy()
     cfg=normalize_weights(weights);out=apply_scores(df,cfg)
-    for m in ["CAGR","Sharpe","Sortino","Calmar","Momentum3M","Momentum6M","Momentum12_1","TechnicalHealthScore","ValueScore","QualityScore"]:
+    for m in ["CAGR","Sharpe","Sortino","Calmar","TechnicalHealthScore","ValueScore","QualityScore"]:
         if m in out:out[f"{m}_Pct"]=pd.to_numeric(out[m],errors="coerce").rank(pct=True)*100
     if "RiskScore" in out:out["RiskScore_Pct"]=out["RiskScore"].rank(pct=True,ascending=False)*100
     inputs=pd.DataFrame(index=out.index)

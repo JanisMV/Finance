@@ -11,8 +11,8 @@ def load_stocks_from_db():
     """Charge l'univers de titres SQL."""
     with get_connection() as conn:return pd.read_sql('SELECT ticker AS "YahooTicker",name AS "Name",country,sector,industry,market_cap FROM stocks ORDER BY market_cap DESC NULLS LAST,ticker ASC',conn)
 
-def run_metrics(tickers_filter=None,risk_free_rate=.02,years_history=5,persist_to_db=True):
-    return metrics.generate_metrics(tickers_filter,risk_free_rate,years_history,persist_to_db)
+def run_metrics(tickers_filter=None,risk_free_rate=.02,years_history=5):
+    return metrics.generate_metrics(tickers_filter,risk_free_rate,years_history)
 
 def run_global_ranking(weights=None):
     weights=normalize_weights(weights)

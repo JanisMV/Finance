@@ -4,7 +4,6 @@ import io
 import numpy as np
 import pandas as pd
 from db import get_connection
-from metrics_database import save_metrics
 
 RISK_FREE_RATE = 0.02
 DEFAULT_WINDOW_YEARS = 5
@@ -120,19 +119,21 @@ def filter_by_adv(prices: pd.DataFrame, min_adv_eur: float = DEFAULT_MIN_ADV_EUR
     if min_adv_eur <= 0 or prices.empty: return prices.copy()
     if not {"volume", "close", "ticker"}.issubset(prices.columns):
         raise ValueError("Filtre ADV demandé mais volume/close indisponibles dans stock_prices.")
-    adv = (prices["volume"].fillna(0) * prices["close"].fillna(0)).groupby(prices["ticker"]).mean()
+    price = (prices["adj_close"].fillna(prices["close"])
+             if "adj_close" in prices else prices["close"])
+    adv = (prices["volume"].fillna(0) * price.fillna(0)).groupby(prices["ticker"]).mean()
     return prices[prices["ticker"].isin(adv[adv >= min_adv_eur].index)].copy()
 
 
 def load_stocks_and_prices(tickers_filter=None, years_history=DEFAULT_WINDOW_YEARS, max_stale_days=DEFAULT_STALE_DAYS, min_adv_eur=DEFAULT_MIN_ADV_EUR):
     """Charge prix par COPY CSV en fenêtre commune; données de volume pour ADV optionnel."""
     clean = [str(t).strip() for t in tickers_filter if pd.notna(t) and str(t).strip()] if tickers_filter is not None else None
-    if clean == []: return pd.DataFrame(columns=["ticker","name"]), pd.DataFrame(columns=["ticker","date","close","volume"])
-    where = ["p.close IS NOT NULL"]
+    if clean == []: return pd.DataFrame(columns=["ticker","name"]), pd.DataFrame(columns=["ticker","date","adj_close","close","volume"])
+    where = ["COALESCE(p.adj_close, p.close) IS NOT NULL"]
     params = []
     if clean: where.append("p.ticker = ANY(%s)"); params.append(clean)
     if years_history and years_history > 0: where.append("p.date >= CURRENT_DATE - (%s * INTERVAL '1 year')"); params.append(int(years_history))
-    sql = f"SELECT p.ticker,p.date,p.close,p.volume FROM stock_prices p WHERE {' AND '.join(where)} ORDER BY p.ticker,p.date"
+    sql = f"SELECT p.ticker,p.date,COALESCE(p.adj_close,p.close) AS adj_close,p.close,p.volume FROM stock_prices p WHERE {' AND '.join(where)} ORDER BY p.ticker,p.date"
     with get_connection() as conn:
         stocks = pd.read_sql("SELECT ticker,name,trailing_pe,enterprise_to_ebitda,return_on_equity,profit_margin,total_debt,total_cash,ebitda FROM stocks", conn)
         buf = io.StringIO()
@@ -148,16 +149,16 @@ def load_stocks_and_prices(tickers_filter=None, years_history=DEFAULT_WINDOW_YEA
     return stocks, prices
 
 
-def generate_metrics(tickers_filter=None, risk_free_rate=RISK_FREE_RATE, years_history=DEFAULT_WINDOW_YEARS, persist_to_db=True, max_stale_days=DEFAULT_STALE_DAYS, min_adv_eur=DEFAULT_MIN_ADV_EUR):
-    """Génère métriques et classements; persiste uniquement les métriques brutes."""
+def generate_metrics(tickers_filter=None, risk_free_rate=RISK_FREE_RATE, years_history=DEFAULT_WINDOW_YEARS, max_stale_days=DEFAULT_STALE_DAYS, min_adv_eur=DEFAULT_MIN_ADV_EUR):
+    """Génère métriques et classements en mémoire à partir des cours ajustés."""
     stocks, prices = load_stocks_and_prices(tickers_filter, years_history, max_stale_days, min_adv_eur)
     if prices.empty: return pd.DataFrame(), {}
-    prices = prices.dropna(subset=["close"])
+    prices = prices.dropna(subset=["adj_close"])
     name_map = dict(zip(stocks.ticker, stocks.name))
     fundamentals = stocks.set_index("ticker").to_dict("index")
     results = []
     for ticker, grp in split_by_ticker(prices):
-        series = grp.set_index("date")["close"]
+        series = grp.set_index("date")["adj_close"]
         # Exclure artefact de rendement ponctuel réversible avant analyse.
         series = neutralize_suspicious_returns(series)
         stats = calculate_metrics(series, risk_free_rate)
@@ -173,7 +174,6 @@ def generate_metrics(tickers_filter=None, risk_free_rate=RISK_FREE_RATE, years_h
             results.append(stats)
     df = pd.DataFrame(results)
     if df.empty: return df, {}
-    if persist_to_db: save_metrics(df)
     from scoring import apply_scores, DEFAULT_SCORE_WEIGHTS
     scored = apply_scores(df, DEFAULT_SCORE_WEIGHTS)
     sort_rules = {"CAGR":False,"Sharpe":False,"Sortino":False,"Calmar":False,"Momentum3M":False,"Momentum6M":False,"Momentum12_1":False,"ValueScore":False,"QualityScore":False,"Volatility":True,"MaxDrawdown":False,"DownsideVolatility":True,"CVaR95":True,"RiskScore":True,"TechnicalHealthScore":False}

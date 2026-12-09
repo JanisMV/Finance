@@ -4,21 +4,18 @@ from db import get_connection
 from scoring import add_global_score, DEFAULT_SCORE_WEIGHTS
 
 
-def load_metrics():
-    """Charge les champs métriques sans dépendre des colonnes de score historiques."""
-    with get_connection() as conn:
-        return pd.read_sql("SELECT m.ticker,m.name,m.cagr,m.volatility,m.sharpe,m.sortino,m.calmar,m.maxdrawdown,m.momentum3m,m.momentum6m,m.momentum12m AS momentum12_1,m.rsi,m.mm200distance,m.mm200slope,m.downsidevolatility,m.cvar95,s.trailing_pe,s.enterprise_to_ebitda,s.return_on_equity,s.profit_margin,s.total_debt,s.total_cash,s.ebitda FROM stock_metrics m JOIN stocks s ON s.ticker=m.ticker", conn)
+def load_metrics(years_history=5):
+    """Calcule les métriques brutes à la volée; aucune table de métriques n'est lue."""
+    from metrics import generate_metrics
+    df, _ = generate_metrics(years_history=years_history)
+    return df
 
 
-def create_global_ranking(weights: dict | None = None):
-    """Valide explicitement les poids et recalcule les scores sur les données chargées."""
-    df = load_metrics()
+def create_global_ranking(weights: dict | None = None, years_history=5):
+    """Calcule les métriques et scores en mémoire depuis les cours ajustés."""
+    df = load_metrics(years_history=years_history)
     if df.empty: return df
-    df["netdebttoebitda"] = pd.to_numeric(df["total_debt"], errors="coerce").sub(pd.to_numeric(df["total_cash"], errors="coerce")).div(pd.to_numeric(df["ebitda"], errors="coerce").where(pd.to_numeric(df["ebitda"], errors="coerce") > 0))
-    df.loc[pd.to_numeric(df["ebitda"], errors="coerce") <= 0, "netdebttoebitda"] = float("nan")
-    rename = {"ticker":"Ticker","name":"Name","cagr":"CAGR","volatility":"Volatility","sharpe":"Sharpe","sortino":"Sortino","calmar":"Calmar","maxdrawdown":"MaxDrawdown","momentum3m":"Momentum3M","momentum6m":"Momentum6M","momentum12_1":"Momentum12_1","rsi":"RSI","mm200distance":"MM200Distance","mm200slope":"MM200Slope","downsidevolatility":"DownsideVolatility","cvar95":"CVaR95","trailing_pe":"TrailingPE","enterprise_to_ebitda":"EnterpriseToEbitda","return_on_equity":"ReturnOnEquity","profit_margin":"ProfitMargin","total_debt":"TotalDebt","total_cash":"TotalCash","ebitda":"EBITDA","netdebttoebitda":"NetDebtToEbitda"}
-    return add_global_score(df.rename(columns=rename), weights if weights is not None else DEFAULT_SCORE_WEIGHTS)
-
+    return add_global_score(df, weights if weights is not None else DEFAULT_SCORE_WEIGHTS)
 
 def save_global_ranking(df):
     """Enregistre la compatibilité historique global_rankings via upsert (sans TRUNCATE)."""
