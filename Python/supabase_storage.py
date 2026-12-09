@@ -21,8 +21,12 @@ def _client():
 def load_europe_stocks():
     """Télécharge et lit la liste européenne depuis Supabase Storage."""
     raw=_client().storage.from_("StockBase").download("europe_stocks.csv")
-    return pd.read_csv(io.BytesIO(raw))
-
+    return pd.read_csv(
+        io.BytesIO(raw),
+        sep=None,
+        engine="python",
+        encoding="utf-8-sig",
+    )
 
 def save_temp_europe_stocks():
     """Écrit une copie temporaire locale et retourne son chemin et son DataFrame."""

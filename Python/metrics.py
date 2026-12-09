@@ -48,36 +48,50 @@ def calculate_cvar(returns: pd.Series | np.ndarray, tail_fraction: float = 0.05)
     return float(np.partition(losses, len(losses) - n)[-n:].mean())
 
 
-def calculate_metrics(prices: pd.Series, risk_free_rate: float = RISK_FREE_RATE):
-    """Calcule métriques brutes sur une série ordonnée de cours ajustés."""
-    prices = pd.Series(prices, dtype=float).dropna().sort_index()
-    prices = prices[~prices.index.duplicated(keep="last")]
-    prices = prices[prices > 0]
-    if len(prices) < 253: return None
-    returns = prices.pct_change(fill_method=None).dropna()
-    if len(returns) < 252: return None
-    yrs = (prices.index[-1] - prices.index[0]).days / 365.25
-    if yrs <= 0: return None
-    cagr = (prices.iloc[-1] / prices.iloc[0]) ** (1.0 / yrs) - 1.0
-    rf = (1 + risk_free_rate) ** (1 / 252) - 1
-    excess = returns - rf
-    vol = returns.std(ddof=1)
-    downside = float(np.sqrt(np.mean(np.minimum(0, excess) ** 2)))
-    mdd = float((prices / prices.cummax() - 1).min())
-    mom3 = prices.iloc[-1] / prices.iloc[-64] - 1 if len(prices) >= 64 else np.nan
-    mom6 = prices.iloc[-1] / prices.iloc[-127] - 1 if len(prices) >= 127 else np.nan
-    # Momentum 12-1 : P[t-21] / P[t-252] - 1; en iloc, t-21 = -22.
-    mom12_1 = prices.iloc[-22] / prices.iloc[-253] - 1 if len(prices) >= 253 else np.nan
-    t = latest_technical_metrics(prices)
-    return {
-        "CAGR": cagr * 100, "Volatility": vol * np.sqrt(252) * 100,
-        "Sharpe": float(excess.mean() / vol * np.sqrt(252)) if pd.notna(vol) and vol > 0 else np.nan,
-        "Sortino": float(excess.mean() / downside * np.sqrt(252)) if downside > 0 else np.nan,
-        "MaxDrawdown": mdd * 100, "Calmar": cagr / abs(mdd) if mdd != 0 else np.nan,
-        "Momentum3M": mom3 * 100, "Momentum6M": mom6 * 100, "Momentum12_1": mom12_1 * 100,
-        **t, "DownsideVolatility": downside * np.sqrt(252) * 100,
-        "CVaR95": calculate_cvar(returns) * 100,
-    }
+def calculate_metrics(prices: pd.Series, risk_free_rate: float = RISK_FREE_RATE, return_reason: bool = False):
+    """Calcule les métriques; optionnellement retourne (résultat, raison de rejet)."""
+    try:
+        raw = pd.Series(prices, dtype=float)
+        valid = raw.dropna().sort_index()
+        valid = valid[~valid.index.duplicated(keep="last")]
+        valid = valid[np.isfinite(valid) & (valid > 0)]
+        if len(valid) < 253:
+            reason = "Historique insuffisant (<253 cours valides; valeurs manquantes ou <= 0 retirées)"
+            return (None, reason) if return_reason else None
+        returns = valid.pct_change(fill_method=None).dropna()
+        returns = returns[np.isfinite(returns)]
+        if len(returns) < 252:
+            reason = "Historique insuffisant (<252 rendements)"
+            return (None, reason) if return_reason else None
+        yrs = (valid.index[-1] - valid.index[0]).days / 365.25
+        if yrs <= 0:
+            reason = "Erreur de calcul (période historique non positive)"
+            return (None, reason) if return_reason else None
+        cagr = (valid.iloc[-1] / valid.iloc[0]) ** (1.0 / yrs) - 1.0
+        rf = (1 + risk_free_rate) ** (1 / 252) - 1
+        excess = returns - rf
+        vol = returns.std(ddof=1)
+        downside = float(np.sqrt(np.mean(np.minimum(0, excess) ** 2)))
+        mdd = float((valid / valid.cummax() - 1).min())
+        mom3 = valid.iloc[-1] / valid.iloc[-64] - 1 if len(valid) >= 64 else np.nan
+        mom6 = valid.iloc[-1] / valid.iloc[-127] - 1 if len(valid) >= 127 else np.nan
+        # Momentum 12-1 : P[t-21] / P[t-252] - 1; en iloc, t-21 = -22.
+        mom12_1 = valid.iloc[-22] / valid.iloc[-253] - 1 if len(valid) >= 253 else np.nan
+        t = latest_technical_metrics(valid)
+        result = {
+            "CAGR": cagr * 100, "Volatility": vol * np.sqrt(252) * 100,
+            "Sharpe": float(excess.mean() / vol * np.sqrt(252)) if pd.notna(vol) and vol > 0 else np.nan,
+            "Sortino": float(excess.mean() / downside * np.sqrt(252)) if downside > 0 else np.nan,
+            "MaxDrawdown": mdd * 100, "Calmar": cagr / abs(mdd) if mdd != 0 else np.nan,
+            "Momentum3M": mom3 * 100, "Momentum6M": mom6 * 100, "Momentum12_1": mom12_1 * 100,
+            **t, "DownsideVolatility": downside * np.sqrt(252) * 100,
+            "CVaR95": calculate_cvar(returns) * 100,
+        }
+        return (result, None) if return_reason else result
+    except Exception:
+        if return_reason:
+            return None, "Erreur de calcul des métriques"
+        raise
 
 
 def split_by_ticker(frame: pd.DataFrame) -> list[tuple[str, pd.DataFrame]]:
@@ -125,10 +139,14 @@ def filter_by_adv(prices: pd.DataFrame, min_adv_eur: float = DEFAULT_MIN_ADV_EUR
     return prices[prices["ticker"].isin(adv[adv >= min_adv_eur].index)].copy()
 
 
-def load_stocks_and_prices(tickers_filter=None, years_history=DEFAULT_WINDOW_YEARS, max_stale_days=DEFAULT_STALE_DAYS, min_adv_eur=DEFAULT_MIN_ADV_EUR):
-    """Charge prix par COPY CSV en fenêtre commune; données de volume pour ADV optionnel."""
+def load_stocks_and_prices(tickers_filter=None, years_history=DEFAULT_WINDOW_YEARS, max_stale_days=DEFAULT_STALE_DAYS, min_adv_eur=DEFAULT_MIN_ADV_EUR, return_diagnostics=False):
+    """Charge cours et fondamentaux; diagnostics optionnels conservent les causes d'exclusion."""
     clean = [str(t).strip() for t in tickers_filter if pd.notna(t) and str(t).strip()] if tickers_filter is not None else None
-    if clean == []: return pd.DataFrame(columns=["ticker","name"]), pd.DataFrame(columns=["ticker","date","adj_close","close","volume"])
+    if clean == []:
+        empty_stocks = pd.DataFrame(columns=["ticker", "name"])
+        empty_prices = pd.DataFrame(columns=["ticker", "date", "adj_close", "close", "volume"])
+        diag = {"input_tickers": [], "latest_db_date": None, "excluded": {}}
+        return (empty_stocks, empty_prices, diag) if return_diagnostics else (empty_stocks, empty_prices)
     where = ["COALESCE(p.adj_close, p.close) IS NOT NULL"]
     params = []
     if clean: where.append("p.ticker = ANY(%s)"); params.append(clean)
@@ -136,46 +154,117 @@ def load_stocks_and_prices(tickers_filter=None, years_history=DEFAULT_WINDOW_YEA
     sql = f"SELECT p.ticker,p.date,COALESCE(p.adj_close,p.close) AS adj_close,p.close,p.volume FROM stock_prices p WHERE {' AND '.join(where)} ORDER BY p.ticker,p.date"
     with get_connection() as conn:
         stocks = pd.read_sql("SELECT ticker,name,trailing_pe,enterprise_to_ebitda,return_on_equity,profit_margin,total_debt,total_cash,ebitda FROM stocks", conn)
+        latest_db_date = pd.read_sql("SELECT MAX(date) AS latest_date FROM stock_prices", conn).iloc[0]["latest_date"]
         buf = io.StringIO()
         with conn.cursor() as cur:
-            # COPY ne gère pas les paramètres psycopg2: mogrify quote les valeurs préalablement.
             rendered = cur.mogrify(sql, tuple(params)).decode()
             cur.copy_expert(f"COPY ({rendered}) TO STDOUT WITH CSV HEADER", buf)
     buf.seek(0)
     prices = pd.read_csv(buf, parse_dates=["date"], dtype={"ticker": str})
+    if clean is not None:
+        input_tickers = list(dict.fromkeys(clean))
+    else:
+        input_tickers = list(dict.fromkeys(stocks["ticker"].dropna().astype(str))) if "ticker" in stocks else []
+    raw_tickers = set(prices["ticker"].dropna().astype(str)) if not prices.empty else set()
+    excluded = {}
+    for ticker in input_tickers:
+        if ticker not in raw_tickers:
+            excluded[ticker] = "Aucune donnée de prix exploitable"
     if not prices.empty:
-        prices = filter_stale_tickers(prices, max_stale_days)
-        prices = filter_by_adv(prices, min_adv_eur)
-    return stocks, prices
+        dates = pd.to_datetime(prices["date"])
+        reference_date = pd.Timestamp(latest_db_date) if pd.notna(latest_db_date) else dates.max()
+        cutoff = reference_date - pd.Timedelta(days=max_stale_days)
+        last_dates = dates.groupby(prices["ticker"]).max()
+        stale = set(last_dates[last_dates < cutoff].index.astype(str))
+        for ticker in input_tickers:
+            if ticker not in excluded and ticker in stale:
+                excluded[ticker] = "Données périmées (>5 jours avant la dernière date en base)" if max_stale_days == 5 else f"Données périmées (>{max_stale_days} jours avant la dernière date en base)"
+        prices = prices[~prices["ticker"].astype(str).isin(stale)].copy()
+        if min_adv_eur > 0:
+            eligible = set(prices["ticker"].astype(str))
+            try:
+                after_adv = filter_by_adv(prices, min_adv_eur)
+                kept_adv = set(after_adv["ticker"].astype(str))
+                for ticker in input_tickers:
+                    if ticker not in excluded and ticker in eligible and ticker not in kept_adv:
+                        excluded[ticker] = "Liquidité insuffisante (filtre ADV)"
+                prices = after_adv
+            except Exception:
+                for ticker in input_tickers:
+                    if ticker not in excluded and ticker in eligible:
+                        excluded[ticker] = "Erreur du filtre de liquidité (ADV)"
+                prices = prices.iloc[0:0].copy()
+    diagnostics = {"input_tickers": input_tickers, "latest_db_date": latest_db_date, "excluded": excluded}
+    return (stocks, prices, diagnostics) if return_diagnostics else (stocks, prices)
 
 
-def generate_metrics(tickers_filter=None, risk_free_rate=RISK_FREE_RATE, years_history=DEFAULT_WINDOW_YEARS, max_stale_days=DEFAULT_STALE_DAYS, min_adv_eur=DEFAULT_MIN_ADV_EUR):
-    """Génère métriques et classements en mémoire à partir des cours ajustés."""
-    stocks, prices = load_stocks_and_prices(tickers_filter, years_history, max_stale_days, min_adv_eur)
-    if prices.empty: return pd.DataFrame(), {}
-    prices = prices.dropna(subset=["adj_close"])
-    name_map = dict(zip(stocks.ticker, stocks.name))
-    fundamentals = stocks.set_index("ticker").to_dict("index")
+def generate_metrics(tickers_filter=None, risk_free_rate=RISK_FREE_RATE, years_history=DEFAULT_WINDOW_YEARS, max_stale_days=DEFAULT_STALE_DAYS, min_adv_eur=DEFAULT_MIN_ADV_EUR, return_exclusions=False):
+    """Génère métriques et classements; diagnostics détaillés accessibles sans casser l'API."""
+    stocks, prices, diagnostics = load_stocks_and_prices(tickers_filter, years_history, max_stale_days, min_adv_eur, return_diagnostics=True)
+    excluded = dict(diagnostics["excluded"])
+    input_tickers = diagnostics["input_tickers"]
+    prices = prices.dropna(subset=["adj_close"]) if not prices.empty else prices
+    if input_tickers and not prices.empty:
+        prices = prices[prices["ticker"].astype(str).isin(set(input_tickers))].copy()
+    # Les tickers ayant uniquement des cours manquants, ou trop peu de cours exploitables,
+    # sont encore présents dans l'univers mais ne produisent aucune métrique.
+    viable_tickers = set(prices["ticker"].astype(str)) if not prices.empty else set()
+    for ticker in input_tickers:
+        if ticker not in excluded and ticker not in viable_tickers:
+            excluded[ticker] = "Historique insuffisant (<253 cours valides; valeurs manquantes ou <= 0 retirées)"
+    name_map = dict(zip(stocks.ticker.astype(str), stocks.name)) if "ticker" in stocks and "name" in stocks else {}
+    fundamentals = stocks.assign(ticker=stocks["ticker"].astype(str)).set_index("ticker").to_dict("index") if "ticker" in stocks else {}
     results = []
-    for ticker, grp in split_by_ticker(prices):
-        series = grp.set_index("date")["adj_close"]
-        # Exclure artefact de rendement ponctuel réversible avant analyse.
-        series = neutralize_suspicious_returns(series)
-        stats = calculate_metrics(series, risk_free_rate)
-        if stats is not None:
-            stats.update(Ticker=ticker, Name=name_map.get(ticker, ticker))
-            meta = fundamentals.get(ticker, {})
-            stats.update(TrailingPE=meta.get("trailing_pe"), EnterpriseToEbitda=meta.get("enterprise_to_ebitda"),
-                         ReturnOnEquity=meta.get("return_on_equity"), ProfitMargin=meta.get("profit_margin"),
-                         TotalDebt=meta.get("total_debt"), TotalCash=meta.get("total_cash"), EBITDA=meta.get("ebitda"))
-            debt, cash, ebitda = stats["TotalDebt"], stats["TotalCash"], stats["EBITDA"]
-            try: stats["NetDebtToEbitda"] = (float(debt or 0) - float(cash or 0)) / float(ebitda) if ebitda and float(ebitda) > 0 and debt is not None and cash is not None else np.nan
-            except (TypeError, ValueError, ZeroDivisionError): stats["NetDebtToEbitda"] = np.nan
-            results.append(stats)
+    if not prices.empty:
+        for ticker, grp in split_by_ticker(prices):
+            if ticker in excluded:
+                continue
+            try:
+                series = grp.set_index("date")["adj_close"]
+                series = neutralize_suspicious_returns(series)
+                stats, reason = calculate_metrics(series, risk_free_rate, return_reason=True)
+                if stats is None:
+                    excluded[ticker] = reason or "Erreur de calcul des métriques"
+                    continue
+                stats.update(Ticker=ticker, Name=name_map.get(ticker, ticker))
+                meta = fundamentals.get(ticker, {})
+                stats.update(TrailingPE=meta.get("trailing_pe"), EnterpriseToEbitda=meta.get("enterprise_to_ebitda"),
+                             ReturnOnEquity=meta.get("return_on_equity"), ProfitMargin=meta.get("profit_margin"),
+                             TotalDebt=meta.get("total_debt"), TotalCash=meta.get("total_cash"), EBITDA=meta.get("ebitda"))
+                debt, cash, ebitda = stats["TotalDebt"], stats["TotalCash"], stats["EBITDA"]
+                try: stats["NetDebtToEbitda"] = (float(debt or 0) - float(cash or 0)) / float(ebitda) if ebitda and float(ebitda) > 0 and debt is not None and cash is not None else np.nan
+                except (TypeError, ValueError, ZeroDivisionError): stats["NetDebtToEbitda"] = np.nan
+                results.append(stats)
+            except Exception:
+                excluded[ticker] = "Erreur de calcul des métriques"
     df = pd.DataFrame(results)
-    if df.empty: return df, {}
-    from scoring import apply_scores, DEFAULT_SCORE_WEIGHTS
-    scored = apply_scores(df, DEFAULT_SCORE_WEIGHTS)
-    sort_rules = {"CAGR":False,"Sharpe":False,"Sortino":False,"Calmar":False,"Momentum3M":False,"Momentum6M":False,"Momentum12_1":False,"ValueScore":False,"QualityScore":False,"Volatility":True,"MaxDrawdown":False,"DownsideVolatility":True,"CVaR95":True,"RiskScore":True,"TechnicalHealthScore":False}
-    rankings = {m: scored[["Name","Ticker",m]].dropna().sort_values(m, ascending=a).reset_index(drop=True) for m,a in sort_rules.items() if m in scored}
+    if not df.empty:
+        from scoring import apply_scores, DEFAULT_SCORE_WEIGHTS
+        scored = apply_scores(df, DEFAULT_SCORE_WEIGHTS)
+        sort_rules = {"CAGR":False,"Sharpe":False,"Sortino":False,"Calmar":False,"Momentum3M":False,"Momentum6M":False,"Momentum12_1":False,"ValueScore":False,"QualityScore":False,"Volatility":True,"MaxDrawdown":False,"DownsideVolatility":True,"CVaR95":True,"RiskScore":True,"TechnicalHealthScore":False}
+        rankings = {m: scored[["Name","Ticker",m]].dropna().sort_values(m, ascending=a).reset_index(drop=True) for m,a in sort_rules.items() if m in scored}
+    else:
+        scored, rankings = df, {}
+    # Unusual/unclassified conditions are still accounted for exactly once.
+    kept = (set(scored["Ticker"].astype(str)) & set(input_tickers)) if "Ticker" in scored else set()
+    for ticker in input_tickers:
+        if ticker not in kept and ticker not in excluded:
+            excluded[ticker] = "Autre filtre / résultat indisponible"
+    reasons = ["Aucune donnée de prix exploitable", "Données périmées (>5 jours avant la dernière date en base)",
+               "Liquidité insuffisante (filtre ADV)", "Erreur du filtre de liquidité (ADV)",
+               "Historique insuffisant (<253 cours valides; valeurs manquantes ou <= 0 retirées)",
+               "Historique insuffisant (<252 rendements)", "Erreur de calcul (période historique non positive)",
+               "Erreur de calcul des métriques", "Autre filtre / résultat indisponible"]
+    for ticker, reason in excluded.items():
+        if reason not in reasons: reasons.append(reason)
+    exclusion_details = {reason: {"count": sum(1 for r in excluded.values() if r == reason),
+                                  "tickers": [ticker for ticker in input_tickers if excluded.get(ticker) == reason]}
+                         for reason in reasons}
+    # Expose counts and lists, including zero-count categories, in DataFrame attrs.
+    payload = {"input_count": len(input_tickers), "kept_count": len(kept), "excluded_count": len(input_tickers) - len(kept),
+               "counts_sum": sum(item["count"] for item in exclusion_details.values()), "by_reason": exclusion_details}
+    scored.attrs["exclusions"] = payload
+    if return_exclusions:
+        return scored, rankings, payload
     return scored, rankings
+

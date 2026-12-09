@@ -12,10 +12,11 @@ import rpo_engine as rpo
 """
 Anki
 
+Comment y a autant de données de prix non exploitables !!!??? 238
+
 ATTENTION A CAUSE DES 5 ANS LES JEUNES BOITES (Energyvison) SE FONT BZ LE CUL
 
 Crée nouveau score BETA ALPHA EBITDA ROE ect...
-Exclus ou neutralise les PER négatifs (sociétés en perte) au lieu de leur donner un bon score.
 
 Markowitz et Hierarchical Risk Parity -> comprendre (on utilise HRP mais en version un peu pté)
 
@@ -429,6 +430,8 @@ with tab_rpo:
         st.session_state.rpo_metrics_df = None
     if "rpo_rankings" not in st.session_state:
         st.session_state.rpo_rankings = {}
+    if "rpo_exclusions" not in st.session_state:
+        st.session_state.rpo_exclusions = None
     if "rpo_global_df" not in st.session_state:
         st.session_state.rpo_global_df = None
     if "rpo_hrp_selected" not in st.session_state:
@@ -488,14 +491,42 @@ with tab_rpo:
     if st.button("Calculer les métriques", key="btn_rpo_calc_metrics"):
         try:
             with st.spinner("Calcul des métriques depuis la base SQL..."):
-                df_m, ranks = rpo.run_metrics(
+                df_m, ranks, exclusions = rpo.run_metrics(
                     tickers_filter=st.session_state.rpo_tickers_filter,
                     risk_free_rate=rf_input,
-                    years_history=years_metrics_input
+                    years_history=years_metrics_input,
+                    return_exclusions=True
                 )
             st.session_state.rpo_metrics_df = df_m
             st.session_state.rpo_rankings = ranks
-            st.success(f"Métriques calculées à la volée pour {len(df_m)} actions.")
+            st.session_state.rpo_exclusions = exclusions
+            input_count = exclusions["input_count"]
+            kept_count = exclusions["kept_count"]
+            excluded_count = exclusions["excluded_count"]
+            st.success(
+                f"Métriques calculées : {input_count} tickers en entrée, "
+                f"{kept_count} conservés, {excluded_count} exclus."
+            )
+            labels_fr = {
+                "Aucune donnée de prix exploitable": "Aucune donnée de prix exploitable",
+                "Données périmées (>5 jours avant la dernière date en base)": "Données périmées",
+                "Liquidité insuffisante (filtre ADV)": "Liquidité insuffisante (filtre ADV)",
+                "Erreur du filtre de liquidité (ADV)": "Erreur du filtre de liquidité (ADV)",
+                "Historique insuffisant (<253 cours valides; valeurs manquantes ou <= 0 retirées)": "Moins de 253 cours valides (après retrait des valeurs manquantes ou ≤ 0)",
+                "Historique insuffisant (<252 rendements)": "Moins de 252 rendements",
+                "Erreur de calcul (période historique non positive)": "Période historique non positive",
+                "Erreur de calcul des métriques": "Erreur de calcul des métriques",
+                "Autre filtre / résultat indisponible": "Autre filtre / résultat indisponible",
+            }
+            with st.expander("Détail des exclusions par raison"):
+                for reason, detail in exclusions["by_reason"].items():
+                    if detail["count"]:
+                        st.markdown(f"**{labels_fr.get(reason, reason)} : {detail['count']}**")
+                        st.write(", ".join(map(str, detail["tickers"])))
+                st.caption(
+                    f"Vérification : {exclusions['counts_sum']} exclusions réparties par raison "
+                    f"(total exclu : {excluded_count})."
+                )
         except Exception as e:
             st.error(f"Erreur calcul métriques : {e}")
 

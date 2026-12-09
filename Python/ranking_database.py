@@ -4,10 +4,14 @@ from db import get_connection
 from scoring import add_global_score, DEFAULT_SCORE_WEIGHTS
 
 
-def load_metrics(years_history=5):
-    """Calcule les métriques brutes à la volée; aucune table de métriques n'est lue."""
+def load_metrics(years_history=5, return_exclusions=False):
+    """Calcule les métriques brutes; diagnostics accessibles sans casser l’API historique."""
     from metrics import generate_metrics
-    df, _ = generate_metrics(years_history=years_history)
+    result = generate_metrics(years_history=years_history, return_exclusions=return_exclusions)
+    if return_exclusions:
+        df, _, exclusions = result
+        return df, exclusions
+    df, _ = result
     return df
 
 
