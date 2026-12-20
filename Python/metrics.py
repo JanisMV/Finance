@@ -9,6 +9,9 @@ RISK_FREE_RATE = 0.02
 DEFAULT_WINDOW_YEARS = 5
 DEFAULT_STALE_DAYS = 5
 DEFAULT_MIN_ADV_EUR = 0.0
+# Minimum viable history: roughly one quarter of trading sessions. Longer-horizon
+# fields remain NaN until enough observations exist and scoring renormalizes coverage.
+MIN_HISTORY_POINTS = 253
 
 
 def calculate_rsi(prices: pd.Series, period: int = 14) -> pd.Series:
@@ -55,13 +58,13 @@ def calculate_metrics(prices: pd.Series, risk_free_rate: float = RISK_FREE_RATE,
         valid = raw.dropna().sort_index()
         valid = valid[~valid.index.duplicated(keep="last")]
         valid = valid[np.isfinite(valid) & (valid > 0)]
-        if len(valid) < 253:
-            reason = "Historique insuffisant (<253 cours valides; valeurs manquantes ou <= 0 retirées)"
+        if len(valid) < MIN_HISTORY_POINTS:
+            reason = f"Historique insuffisant (<{MIN_HISTORY_POINTS} cours valides; valeurs manquantes ou <= 0 retirées)"
             return (None, reason) if return_reason else None
         returns = valid.pct_change(fill_method=None).dropna()
         returns = returns[np.isfinite(returns)]
-        if len(returns) < 252:
-            reason = "Historique insuffisant (<252 rendements)"
+        if len(returns) < MIN_HISTORY_POINTS - 1:
+            reason = f"Historique insuffisant (<{MIN_HISTORY_POINTS - 1} rendements)"
             return (None, reason) if return_reason else None
         yrs = (valid.index[-1] - valid.index[0]).days / 365.25
         if yrs <= 0:
@@ -211,7 +214,7 @@ def generate_metrics(tickers_filter=None, risk_free_rate=RISK_FREE_RATE, years_h
     viable_tickers = set(prices["ticker"].astype(str)) if not prices.empty else set()
     for ticker in input_tickers:
         if ticker not in excluded and ticker not in viable_tickers:
-            excluded[ticker] = "Historique insuffisant (<253 cours valides; valeurs manquantes ou <= 0 retirées)"
+            excluded[ticker] = f"Historique insuffisant (<{MIN_HISTORY_POINTS} cours valides; valeurs manquantes ou <= 0 retirées)"
     name_map = dict(zip(stocks.ticker.astype(str), stocks.name)) if "ticker" in stocks and "name" in stocks else {}
     fundamentals = stocks.assign(ticker=stocks["ticker"].astype(str)).set_index("ticker").to_dict("index") if "ticker" in stocks else {}
     results = []
@@ -252,8 +255,8 @@ def generate_metrics(tickers_filter=None, risk_free_rate=RISK_FREE_RATE, years_h
             excluded[ticker] = "Autre filtre / résultat indisponible"
     reasons = ["Aucune donnée de prix exploitable", "Données périmées (>5 jours avant la dernière date en base)",
                "Liquidité insuffisante (filtre ADV)", "Erreur du filtre de liquidité (ADV)",
-               "Historique insuffisant (<253 cours valides; valeurs manquantes ou <= 0 retirées)",
-               "Historique insuffisant (<252 rendements)", "Erreur de calcul (période historique non positive)",
+               f"Historique insuffisant (<{MIN_HISTORY_POINTS} cours valides; valeurs manquantes ou <= 0 retirées)",
+               f"Historique insuffisant (<{MIN_HISTORY_POINTS - 1} rendements)", "Erreur de calcul (période historique non positive)",
                "Erreur de calcul des métriques", "Autre filtre / résultat indisponible"]
     for ticker, reason in excluded.items():
         if reason not in reasons: reasons.append(reason)

@@ -12,13 +12,17 @@ import rpo_engine as rpo
 """
 Anki
 
-Comment y a autant de données de prix non exploitables !!!??? 238
+Ajouter bilan et compte de résultat des entreprises -> plus ou moins fait avec ROE mais vraiment CLARIFIER tout ce bordel
+
+Factset récupérer tous les antécédents ?
 
 ATTENTION A CAUSE DES 5 ANS LES JEUNES BOITES (Energyvison) SE FONT BZ LE CUL
 
 Crée nouveau score BETA ALPHA EBITDA ROE ect...
 
 Markowitz et Hierarchical Risk Parity -> comprendre (on utilise HRP mais en version un peu pté)
+
+Y A BIEN DEDOUBLEMENT DES PROPAL DE PONDERATIONS et name et ticker sont au milieu dans les tableaux de résultat ??
 
 Réflechir à quand est ce qu'on change les investissements ? Toutes les semaines ? Si cest positif ? Bizarre...
 
@@ -100,15 +104,37 @@ with tab_recherche:
 
             choix = {}
             types_trouves = {}
+            result_rows = []
+            sql_metadata = {}
+            try:
+                search_stocks = rpo.load_stocks_from_db()
+                if search_stocks is not None and "YahooTicker" in search_stocks.columns:
+                    metadata_columns = [c for c in ["sector", "industry", "country"]
+                                        if c in search_stocks.columns]
+                    if metadata_columns:
+                        search_stocks = search_stocks.drop_duplicates(subset="YahooTicker")
+                        sql_metadata = search_stocks.set_index("YahooTicker")[metadata_columns].to_dict("index")
+            except Exception:
+                pass
 
             for r in resultats:
                 symbole = r.get("symbol", "N/A")
-                nom = r.get("shortname", "N/A")
+                nom = r.get("shortname", r.get("longname", "N/A"))
                 typ = r.get("quoteType", "N/A")
                 texte = f"{symbole} | {typ} | {nom}"
                 choix[texte] = symbole
                 types_trouves[symbole] = typ
+                db_info = sql_metadata.get(symbole, {})
+                result_rows.append({
+                    "Ticker": symbole,
+                    "Type": typ,
+                    "Nom": nom,
+                    "Sector": db_info.get("sector") or r.get("sectorDisp") or r.get("sector") or "N/A",
+                    "Industry": db_info.get("industry") or r.get("industryDisp") or r.get("industry") or "N/A",
+                    "Country": db_info.get("country") or r.get("country") or "N/A",
+                })
 
+            st.dataframe(pd.DataFrame(result_rows), use_container_width=True, hide_index=True)
             selection = st.multiselect("Résultats", list(choix.keys()))
 
             if st.button("Ajouter sélection"):
@@ -512,8 +538,8 @@ with tab_rpo:
                 "Données périmées (>5 jours avant la dernière date en base)": "Données périmées",
                 "Liquidité insuffisante (filtre ADV)": "Liquidité insuffisante (filtre ADV)",
                 "Erreur du filtre de liquidité (ADV)": "Erreur du filtre de liquidité (ADV)",
-                "Historique insuffisant (<253 cours valides; valeurs manquantes ou <= 0 retirées)": "Moins de 253 cours valides (après retrait des valeurs manquantes ou ≤ 0)",
-                "Historique insuffisant (<252 rendements)": "Moins de 252 rendements",
+                "Historique insuffisant (<60 cours valides; valeurs manquantes ou <= 0 retirées)": "Moins de 60 cours valides (après retrait des valeurs manquantes ou ≤ 0)",
+                "Historique insuffisant (<59 rendements)": "Moins de 59 rendements",
                 "Erreur de calcul (période historique non positive)": "Période historique non positive",
                 "Erreur de calcul des métriques": "Erreur de calcul des métriques",
                 "Autre filtre / résultat indisponible": "Autre filtre / résultat indisponible",
@@ -588,14 +614,14 @@ with tab_rpo:
             "NetDebtToEbitda": "Dette nette/EBITDA (plus faible = meilleur)",
         }
         global_labels = {
-            "CAGR": "CAGR (rendement annualisé)",
-            "Sharpe": "Sharpe (rendement ajusté de la volatilité)",
-            "Sortino": "Sortino (rendement ajusté du risque baissier)",
-            "Calmar": "Calmar (CAGR rapporté au maximum drawdown)",
-            "RiskScore": "RiskScore (risque financier global, plus bas = meilleur)",
-            "TechnicalHealthScore": "TechnicalHealthScore (santé technique, plus haut = meilleur)",
-            "ValueScore": "ValueScore (PER et VE/EBITDA faibles = meilleur)",
-            "QualityScore": "QualityScore (ROE/marge élevés, dette nette/EBITDA basse)",
+            "CAGR": "GlobalScore · CAGR (rendement annualisé)",
+            "Sharpe": "GlobalScore · Sharpe (rendement ajusté de la volatilité)",
+            "Sortino": "GlobalScore · Sortino (rendement ajusté du risque baissier)",
+            "Calmar": "GlobalScore · Calmar (CAGR rapporté au maximum drawdown)",
+            "RiskScore": "GlobalScore · contribution RiskScore (plus bas = meilleur)",
+            "TechnicalHealthScore": "GlobalScore · contribution TechnicalHealthScore (plus haut = meilleur)",
+            "ValueScore": "GlobalScore · contribution ValueScore (valorisation plus faible = meilleur)",
+            "QualityScore": "GlobalScore · contribution QualityScore (qualité plus élevée = meilleur)",
         }
 
         # Le dernier réglage validé est mémorisé dans la session Streamlit.
@@ -633,6 +659,7 @@ with tab_rpo:
         score_weights = {"technical": {}, "risk": {}, "value": {}, "quality": {}, "global": {}}
 
         with st.form("rpo_score_weights_form"):
+            st.markdown("**Pondérations des sous-scores** — les quatre premiers groupes définissent chacun un score composite.")
             with st.expander("A. TechnicalHealthScore — pondérations par métrique", expanded=True):
                 st.caption(
                     "Plus le score est élevé, plus la configuration technique est favorable. "
@@ -649,7 +676,7 @@ with tab_rpo:
                             help="Poids relatif de cette métrique dans le TechnicalHealthScore."
                         )
 
-            with st.expander("B. RiskScore — pondérations par métrique", expanded=True):
+            with st.expander("B. RiskScore — pondérations par métrique", expanded=False):
                 st.caption(
                     "Plus le score est élevé, plus le risque historique observé est important. "
                     "Le classement final valorise donc un RiskScore faible."
@@ -664,7 +691,7 @@ with tab_rpo:
                             help="Poids relatif de cette métrique dans le RiskScore."
                         )
 
-            with st.expander("C. Value Score — pondérations par composante", expanded=True):
+            with st.expander("C. Value Score — pondérations par composante", expanded=False):
                 st.caption("Les composantes sont converties en percentiles, PER et VE/EBITDA inversés : une valorisation plus faible améliore le score.")
                 cols = st.columns(2)
                 for idx, (metric, default_weight) in enumerate(value_defaults.items()):
@@ -676,7 +703,7 @@ with tab_rpo:
                             help="Poids relatif de cette composante dans le ValueScore."
                         )
 
-            with st.expander("D. Quality Score — pondérations par composante", expanded=True):
+            with st.expander("D. Quality Score — pondérations par composante", expanded=False):
                 st.caption("Les composantes sont converties en percentiles; dette nette/EBITDA est inversée, donc une valeur plus faible améliore le score.")
                 cols = st.columns(2)
                 for idx, (metric, default_weight) in enumerate(quality_defaults.items()):
@@ -688,7 +715,8 @@ with tab_rpo:
                             help="Poids relatif de cette composante dans le QualityScore."
                         )
 
-            with st.expander("E. GlobalScore — pondérations par métrique", expanded=True):
+            st.markdown("**Pondérations du score global** — ce groupe pondère les métriques et les quatre sous-scores ci-dessus (ce ne sont pas des curseurs dupliqués).")
+            with st.expander("E. GlobalScore — pondérations par métrique", expanded=False):
                 st.caption(
                     "Le GlobalScore combine directement les métriques ci-dessous. "
                     "Les mesures de risque sont inversées : un risque plus faible améliore le score."
@@ -811,19 +839,28 @@ with tab_rpo:
         st.markdown("**Actions sélectionnées par HRP :**")
         selected_display = st.session_state.rpo_hrp_selected.copy()
         stocks_metadata = st.session_state.rpo_stocks_df
-        if stocks_metadata is not None and {"YahooTicker", "sector", "industry"}.issubset(stocks_metadata.columns):
-            metadata = (
-                stocks_metadata[["YahooTicker", "sector", "industry"]]
-                .rename(columns={"YahooTicker": "Ticker", "sector": "Sector", "industry": "Industry"})
-                .drop_duplicates(subset="Ticker")
-            )
-            selected_display = selected_display.drop(
-                columns=["Sector", "Industry"], errors="ignore"
-            ).merge(metadata, on="Ticker", how="left")
-            first_columns = [c for c in ["Ticker", "Name", "Sector", "Industry"] if c in selected_display]
-            selected_display = selected_display[first_columns + [
-                c for c in selected_display.columns if c not in first_columns
-            ]]
+        metadata_fields = [c for c in ["sector", "industry", "country"]
+                           if stocks_metadata is not None and c in stocks_metadata.columns]
+        if stocks_metadata is not None and "YahooTicker" in stocks_metadata.columns:
+            if metadata_fields:
+                metadata = (
+                    stocks_metadata[["YahooTicker"] + metadata_fields]
+                    .rename(columns={"YahooTicker": "Ticker", "sector": "Sector",
+                                     "industry": "Industry", "country": "Country"})
+                    .drop_duplicates(subset="Ticker")
+                )
+                selected_display = selected_display.drop(
+                    columns=["Sector", "Industry", "Country"], errors="ignore"
+                ).merge(metadata, on="Ticker", how="left")
+        for column in ["Sector", "Industry", "Country"]:
+            if column not in selected_display.columns:
+                selected_display[column] = "N/A"
+            else:
+                selected_display[column] = selected_display[column].fillna("N/A").replace("", "N/A")
+        metadata_columns = ["Sector", "Industry", "Country"]
+        selected_display = selected_display[
+            [c for c in selected_display.columns if c not in metadata_columns] + metadata_columns
+        ]
         st.dataframe(
             selected_display,
             use_container_width=True,

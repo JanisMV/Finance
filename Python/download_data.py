@@ -49,6 +49,19 @@ def _metadata_frame(df):
     return list(df[["YahooTicker", "Name"]].itertuples(index=False, name=None))
 
 
+def _ensure_stocks_metadata_columns(conn):
+    """Ajoute les colonnes de classification manquantes, sans toucher aux donnees."""
+    cur = conn.cursor()
+    try:
+        cur.execute("SELECT * FROM stocks LIMIT 0")
+        columns = {description[0] for description in cur.description or []}
+        for column in ("sector", "industry", "country"):
+            if column not in columns:
+                cur.execute(f"ALTER TABLE stocks ADD COLUMN {column} TEXT")
+    finally:
+        cur.close()
+
+
 def _save_prices(frame: pd.DataFrame):
     """Charge par COPY temporaire puis upsert des cours brut et ajuste."""
     if frame.empty:
@@ -148,6 +161,15 @@ def _fetch_fundamentals(ticker, need_cap):
         info = {}
     if cap is None and need_cap:
         cap = info.get("marketCap")
+    if not isinstance(info, dict):
+        info = {}
+
+    def clean_text(value):
+        if value is None:
+            return None
+        value = str(value).strip()
+        return value if value and value.lower() not in {"n/a", "none", "nan", "null"} else None
+
     fundamentals = {
         "trailing_pe": info.get("trailingPE"),
         "enterprise_to_ebitda": info.get("enterpriseToEbitda"),
@@ -156,6 +178,9 @@ def _fetch_fundamentals(ticker, need_cap):
         "total_debt": info.get("totalDebt"),
         "total_cash": info.get("totalCash"),
         "ebitda": info.get("ebitda"),
+        "sector": clean_text(info.get("sector")),
+        "industry": clean_text(info.get("industry")),
+        "country": clean_text(info.get("country")),
     }
     return cap, fundamentals
 
@@ -174,7 +199,7 @@ def _fetch_with_backoff(ticker, need_cap):
 
 
 def sync_and_download(start_date="2015-01-01", min_market_cap=500_000_000,
-                      refresh_market_cap=False, only_tickers=['AIM2.MI', '5PGT.OL', 'ABBS.PA', 'ABSBS.PA', 'ABBSA.PA', 'ABB.SW', 'ACN.IR', 'ADDT.ST', 'MLADE.BR', 'ADOBS.PA', 'MLAGI.PA', 'ALLE.IR', 'AMCR.L', 'MIBBS.PA', 'AMSO.VI', 'ANGU.L', 'AON.IR', 'ALAON.PA', 'JXRBS.PA', 'ARDO.PA', 'MLARR.LS', 'ARVBS.PA', 'ASSA.ST', 'ATCA.ST', 'ATCB.ST', 'AUMO.DE', 'AUR.DE', 'MLAZL.PA', 'AZRNW.AS', 'MLAAT.PA', 'SANX.MC', 'BNJW.AS', 'BGA.VI', 'BEIJ.ST', 'BSP.MI', 'BRK', 'MLBIM.PA', 'BPYBS.PA', 'BPBS.PA', 'BIBS3.PA', 'BIBS4.PA', 'SQ', 'BLE', 'BF.MI', 'BFAA.MI', 'BOD.DE', 'BRE.DE', 'BFB', 'C3', 'DSC2S.AS', 'DSCW2.AS', 'DSCW3.AS', 'IBRKA.PA', 'IBRKB.PA', 'COBS1.PA', 'COBS3.PA', 'CBBSA.PA', 'CBSAB.PA', 'CB.SW', 'MLCIA.LS', 'CVA', 'CNHI.AS', 'COLT.AS', 'CPIE.VI', 'CJBS.PA', 'DTRH.DE', 'DEEZW.PA', 'DR.DE', 'DY6', 'BNBS.PA', 'DRNBS.PA', 'DV31.PA', 'DVBS6.PA', 'MLDYN.PA', 'DYT', 'ETN.IR', 'EGN.MI', 'ELUX.ST', 'EKTA.ST', 'ANTM', 'ELIS.HE', 'EPIA.ST', 'EQTC', 'ERICB.ST', 'MLESV.PA', 'ESSI.ST', 'ELX', 'ENX.AS', 'PSTG', 'MLEXX.PA', 'MLEXP.PA', 'BALD.ST', 'FTHB', 'FEU', 'FORT.HE', 'FEY2', 'MLGSH.LS', 'GRMN.SW', 'GDL.IR', 'G.DE', 'NLOK', 'MLGNS.PA', 'SIGBS.PA', 'GETI.ST', 'MLGL.PA', 'HANN.DE', 'MLHA2.PA', 'HELN.SW', 'HMB.ST', 'HENS.DE', 'HEXA.ST', 'HPOL.ST', 'HOLM.ST', 'HUH.HE', 'HU3', 'HUSQ.ST', 'MLIME.PA', 'INDU.ST', 'LATO.ST', 'INVEB.ST', 'JAZZ.IR', 'JAM', 'JCI.IR', 'JUN.DE', 'MLKPS.PA', 'KEMI.HE', 'KESK.HE', 'KINV.ST', 'KLBSO.PA', 'KMAR.OL', 'LAGR.ST', 'LKFT.BR', 'FWON', 'LIFC.ST', 'LINUS.IR', 'LOE', 'LOGBS.PA', 'LUL', 'CYTH', 'LUND.ST', 'LYB.AS', 'FDO', 'MLMGL.PA', 'MANT.HE', 'MMC', '19MW', 'MASBS.PA', 'MKTBS.PA', 'MDTBS.PA', 'MLMED.PA', 'MDT.IR', 'MRKX', 'FB', 'MTBB.HE', 'METS.HE', 'MLNMA.PA', 'MTVAA.MI', 'NAITR.AS', 'NAIW.AS', 'NEMX.DE', 'NFBSA.PA', 'NIBE.ST', 'NIS', 'NGS.OL', 'NDA.HE', 'NDX.DE', 'NUH', 'NVT.IR', 'NXPI.AS', 'ONON.SW', 'ONEBS.PA', 'ONWD.AS', 'MLOBT.LS', 'OUT.HE', 'OWC', 'PNR.IR', 'INPHI.AS', 'VACBS.PA', 'VACBT.PA', 'PPG.OL', 'PLL', 'PATBS.PA', 'PNE.DE', 'PORS.DE', 'PAH.DE', 'PPLA.AS', 'PRXD.MI', 'ALPG.PA', 'QEVT.AS', 'QEVW.AS', 'QGEN.AS', 'QTCO.HE', 'QDX', 'QGAS.OL', 'RLA', 'REE.MC', 'RDC.AS', 'RFU', 'CBR.PA', 'ROG.SW', 'MLROT.PA', 'SAAB.ST', 'SAGA.ST', 'MLSJA.PA', 'SBBB.ST', 'SAMP.HE', 'CBSBS.PA', 'SXP.DE', 'STX.IR', 'SECT.ST', 'SECU.ST', 'SUS', 'SINC.ST', 'ALIE.PA', 'SIX.DE', 'SEBA.ST', 'SKAB.ST', 'SKFB.ST', 'S.DE', 'SMLBS.PA', 'S30DS.PA', 'SPOT.DE', 'SSAB.ST', 'ST.DE', 'STER.HE', 'STEBS.PA', 'MLSPI.PA', 'SCAB.ST', 'SHBA.ST', 'SWEC.ST', 'SWED.ST', 'SYM.DE', 'TDBS2.PA', 'TDBS3.PA', 'TEL.ST', 'TEA.VI', 'TELI.ST', 'BK', 'THEBS.PA', 'THUL.ST', 'TDBS.PA', 'TTH.IR', '18TRA.DE', 'TUI1U.DE', 'UN.DE', 'USFT', 'MLURC.PA', 'VALM.HE', 'PREVA.AS', 'VAZBS.PA', 'ALVER.PA', 'MLVIC.PA', 'MLVDN.LS', 'VOLVB.ST', 'VOLC.ST', 'WAAT28.MI', 'WABC29.MI', 'WDEA27.MI', 'WABTG.MI', 'WART28.MI', 'DEX29.MI', 'WFTC26.MI', 'WGML27.MI', 'WGT27.MI', 'WMARK.MI', 'WPOZ27.MI', 'WRPTN.MI', 'WSGC28.MI', 'WSGC31.MI', 'WSBCA.MI', 'WSBCB.MI', 'WSBCC.MI', 'WSOGES.MI', 'WSOS26.MI', 'WTER29.MI', 'WTWL26.MI', 'WVNXT.MI', 'WALL.ST', 'WDHH28.MI', 'WEHI.MI', 'WETI29.MI', 'WAMI28.MI', 'WGAIN.MI', 'WNABLA.MI', 'WOMG29.MI', 'WSMN26.MI', 'WTLM28.MI', 'WRT.HE', 'WDIT27.MI', 'WTW.IR', 'ALWIN.BR', 'YOUNW.PA', 'ZGU', 'ZUS', 'ZI']
+                      refresh_market_cap=False, only_tickers=None
 ):
     """Met a jour les metadonnees absentes et historise les prix sans effacer les tables.
 
@@ -204,11 +229,15 @@ def sync_and_download(start_date="2015-01-01", min_market_cap=500_000_000,
     rate_streak = 0
     stop = False
 
-    with get_connection() as conn, conn.cursor() as cur:
-        cur.execute("SELECT ticker,MAX(date) FROM stock_prices GROUP BY ticker")
-        last_dates = dict(cur.fetchall())
-        cur.execute("SELECT ticker,market_cap FROM stocks")
-        meta = dict(cur.fetchall())
+    with get_connection() as conn:
+        _ensure_stocks_metadata_columns(conn)
+        with conn.cursor() as cur:
+            cur.execute("SELECT ticker,MAX(date) FROM stock_prices GROUP BY ticker")
+            last_dates = dict(cur.fetchall())
+            cur.execute("SELECT ticker,market_cap,sector,industry,country FROM stocks")
+            meta = {row[0]: {"market_cap": row[1], "sector": row[2],
+                             "industry": row[3], "country": row[4]}
+                    for row in cur.fetchall()}
 
     pairs = _metadata_frame(stocks)
     total = len(pairs)
@@ -222,9 +251,12 @@ def sync_and_download(start_date="2015-01-01", min_market_cap=500_000_000,
         # Titres connus et sous le seuil : inutile de les retelecharger.
         active = []
         for t, n in batch:
-            cap_known = meta.get(t)
+            known = meta.get(t, {})
+            cap_known = known.get("market_cap")
+            classification_complete = all(known.get(field) for field in ("sector", "industry", "country"))
             if (min_market_cap is not None and cap_known is not None
-                    and float(cap_known) < min_market_cap and not refresh_market_cap):
+                    and float(cap_known) < min_market_cap and not refresh_market_cap
+                    and classification_complete):
                 below_threshold.append(t)
                 continue
             active.append((t, n))
@@ -254,9 +286,12 @@ def sync_and_download(start_date="2015-01-01", min_market_cap=500_000_000,
         for i, (ticker, name) in enumerate(active, start=1):
             prefix = f"  [{batch_start + i}/{total}] {ticker}"
             try:
-                old_cap = meta.get(ticker)
+                old_meta = meta.get(ticker, {})
+                old_cap = old_meta.get("market_cap")
                 need_cap = refresh_market_cap or old_cap is None
-                need_info = need_cap  # .info seulement si la fiche est incomplete
+                need_info = (need_cap or any(
+                    not old_meta.get(field) for field in ("sector", "industry", "country")
+                ))
                 cap = old_cap
                 fundamentals = {}
 
@@ -291,16 +326,22 @@ def sync_and_download(start_date="2015-01-01", min_market_cap=500_000_000,
                     # Enregistre pour ne pas la relire au prochain lancement.
                     with get_connection() as conn, conn.cursor() as cur:
                         cur.execute(
-                            "INSERT INTO stocks(ticker,name,market_cap) VALUES(%s,%s,%s) "
-                            "ON CONFLICT(ticker) DO UPDATE SET market_cap=EXCLUDED.market_cap",
-                            (ticker, name, cap),
+                            "INSERT INTO stocks(ticker,name,market_cap,sector,industry,country) "
+                            "VALUES(%s,%s,%s,%s,%s,%s) "
+                            "ON CONFLICT(ticker) DO UPDATE SET name=EXCLUDED.name,"
+                            "market_cap=COALESCE(EXCLUDED.market_cap,stocks.market_cap),"
+                            "sector=COALESCE(EXCLUDED.sector,stocks.sector),"
+                            "industry=COALESCE(EXCLUDED.industry,stocks.industry),"
+                            "country=COALESCE(EXCLUDED.country,stocks.country)",
+                            (ticker, name, cap, fundamentals.get("sector"),
+                             fundamentals.get("industry"), fundamentals.get("country")),
                         )
                     continue
 
                 with get_connection() as conn, conn.cursor() as cur:
                     cur.execute(
-                        "INSERT INTO stocks(ticker,name,market_cap,trailing_pe,enterprise_to_ebitda,return_on_equity,profit_margin,total_debt,total_cash,ebitda) "
-                        "VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) "
+                        "INSERT INTO stocks(ticker,name,market_cap,trailing_pe,enterprise_to_ebitda,return_on_equity,profit_margin,total_debt,total_cash,ebitda,sector,industry,country) "
+                        "VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) "
                         "ON CONFLICT(ticker) DO UPDATE SET name=EXCLUDED.name,"
                         "market_cap=COALESCE(EXCLUDED.market_cap,stocks.market_cap),"
                         "trailing_pe=COALESCE(EXCLUDED.trailing_pe,stocks.trailing_pe),"
@@ -309,10 +350,14 @@ def sync_and_download(start_date="2015-01-01", min_market_cap=500_000_000,
                         "profit_margin=COALESCE(EXCLUDED.profit_margin,stocks.profit_margin),"
                         "total_debt=COALESCE(EXCLUDED.total_debt,stocks.total_debt),"
                         "total_cash=COALESCE(EXCLUDED.total_cash,stocks.total_cash),"
-                        "ebitda=COALESCE(EXCLUDED.ebitda,stocks.ebitda)",
+                        "ebitda=COALESCE(EXCLUDED.ebitda,stocks.ebitda),"
+                        "sector=COALESCE(EXCLUDED.sector,stocks.sector),"
+                        "industry=COALESCE(EXCLUDED.industry,stocks.industry),"
+                        "country=COALESCE(EXCLUDED.country,stocks.country)",
                         (ticker, name, cap, fundamentals.get("trailing_pe"), fundamentals.get("enterprise_to_ebitda"),
                          fundamentals.get("return_on_equity"), fundamentals.get("profit_margin"), fundamentals.get("total_debt"),
-                         fundamentals.get("total_cash"), fundamentals.get("ebitda")),
+                         fundamentals.get("total_cash"), fundamentals.get("ebitda"), fundamentals.get("sector"),
+                         fundamentals.get("industry"), fundamentals.get("country")),
                     )
 
                 subset = _extract(market_data, ticker)

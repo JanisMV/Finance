@@ -17,6 +17,7 @@ ALIASES = {
     "yahoo ticker": "YahooTicker", "yahoo symbol": "YahooTicker",
     "yahoo ticker symbol": "YahooTicker", "ticker": "YahooTicker",
     "exchange": "Exchange", "market": "Exchange", "sector": "Sector", "country": "Country",
+    "currency": "Currency", "quote currency": "Currency",
 }
 # More specific place names are tested before broad exchange-family terms.
 EXCHANGE_SUFFIXES = [
@@ -26,6 +27,7 @@ EXCHANGE_SUFFIXES = [
     (r"milan|italy|italian", ".MI"),
     (r"lisbon|portugal|portuguese", ".LS"),
     (r"dublin|ireland|irish", ".IR"),
+    (r"luxembourg", ".LU"),
     (r"oslo|norway|norwegian", ".OL"),
     (r"copenhagen|denmark|danish", ".CO"),
     (r"stockholm|sweden|swedish", ".ST"),
@@ -45,6 +47,11 @@ EXCHANGE_SUFFIXES = [
     (r"tallinn|estonia|estonian", ".TL"),
     (r"vilnius|lithuania|lithuanian", ".VS"),
 ]
+# Exchange suffixes used for EUR-denominated European listings. A suffix is required
+# even when the feed currency says EUR: Euronext's Global Equity segment includes
+# foreign issuers whose shares merely trade in EUR, not European ordinary shares.
+EUR_SUFFIXES = {".PA", ".AS", ".BR", ".LS", ".MI", ".MC", ".DE", ".F", ".VI", ".HE", ".IR", ".AT", ".LU"}
+
 ISIN_SUFFIXES = {
     "NL": ".AS", "FR": ".PA", "BE": ".BR", "IT": ".MI", "PT": ".LS",
     "IE": ".IR", "NO": ".OL", "DK": ".CO", "SE": ".ST", "FI": ".HE",
@@ -206,6 +213,7 @@ def clean(input_path: Path, output_path: Path) -> dict:
 
     candidates = []
     exchange_counts, unmapped = Counter(), Counter()
+    filter_drop_counts = Counter()
     for ordinal, cells in enumerate(parsed):
         symbol = cells[symbol_idx].strip()
         isin = cells[isin_idx].strip().upper() if isin_idx is not None else ""
@@ -228,6 +236,47 @@ def clean(input_path: Path, output_path: Path) -> dict:
         else:
             base = re.sub(r"\.(AS|PA|DE|SW|L|MI|MC|BR|LS|ST|OL|CO|HE|VI|IR|WA|AT|PR|BD|RO|IS|RG|TL|VS)$", "", base, flags=re.I)
             ticker = base + suffix
+        # EUR quote currency is necessary but not sufficient: Euronext Global
+        # Equity is a trading segment for foreign issuers, not a eurozone listing.
+        # Exclude that segment and US-domiciled issuers even when quoted in EUR.
+        if "global equity market" in exchange.casefold():
+            filter_drop_counts["non_European_global_equity_segment"] += 1
+            continue
+        if isin[:2].upper() == "US":
+            filter_drop_counts["non_European_US_issuer"] += 1
+            continue
+        # Require a recognized eurozone listing suffix and EUR quote currency.
+        # If Currency is absent, the recognized suffix itself is the fallback.
+        suffix_match = re.search(r"\.([A-Za-z]+)$", ticker)
+        ticker_suffix = ("." + suffix_match.group(1).upper()) if suffix_match else ""
+        if currency_idx is not None:
+            if currency.strip().upper() != "EUR":
+                filter_drop_counts["non_EUR_currency"] += 1
+                continue
+        elif ticker_suffix not in EUR_SUFFIXES:
+            filter_drop_counts["non_EUR_or_unmapped_suffix"] += 1
+            continue
+        if ticker_suffix not in EUR_SUFFIXES:
+            filter_drop_counts["non_eurozone_or_missing_suffix"] += 1
+            continue
+
+        name_text = cells[next((i for i, h in enumerate(unique_headers) if h == "Name"), 0)].strip().upper()
+        symbol_text = symbol.strip().upper()
+        # Euronext Access symbols prefixed ML are mostly illiquid micro-caps/products;
+        # preserve Michelin's ordinary ticker exactly "ML". Explicit warrants/BSA,
+        # Italian W* warrants, and entries lacking a regular ticker suffix are excluded.
+        is_ml_access = symbol_text.startswith("ML") and len(symbol_text) > 2
+        is_warrant = (
+            bool(re.search(r"\b(WARRANTS?|BSA|BS\s*\d*|BON[S]? DE SOUSCRIPTION)\b", name_text))
+            or bool(re.search(r"(?:BS|BSA)\d*$", symbol_text))
+            or (ticker_suffix == ".MI" and symbol_text.startswith("W"))
+        )
+        if is_ml_access:
+            filter_drop_counts["ML_prefix_microcap_or_product"] += 1
+            continue
+        if is_warrant:
+            filter_drop_counts["warrant_or_subscription_right"] += 1
+            continue
         if existing_yahoo_idx is not None:
             cells[existing_yahoo_idx] = ticker
         else:
@@ -282,6 +331,7 @@ def clean(input_path: Path, output_path: Path) -> dict:
     return {"encoding": encoding, "delimiter": delimiter, "header_line": header_line + 1,
             "source_columns": headers, "output_columns": out_headers, "rows_seen": rows_seen,
             "rows_written": len(output_rows), "drop_counts": dict(drop_counts),
+            "filter_drop_counts": dict(filter_drop_counts),
             "rows_in": len(parsed), "removed": len(candidates) - len(kept),
             "removed_reasons": dict(removed_reasons), "top_duplicates": top_duplicates,
             "examples": resolved_examples, "exchange_counts": exchange_counts,
@@ -302,7 +352,7 @@ def main() -> int:
     print(f"Encoding: {result['encoding']}; delimiter: {result['delimiter']!r}; header line: {result['header_line']}")
     print(f"Columns before: {result['source_columns']}\nColumns after: {result['output_columns']}")
     print(f"Rows examined: {result['rows_seen']}; written: {result['rows_written']}; drops: {result['drop_counts']}")
-    print(f"Rows in: {result['rows_in']}; duplicates removed: {result['removed']} ({result['removed_reasons']}); rows out: {result['rows_written']}")
+    print(f"Rows in: {result['rows_in']}; policy-filter drops: {result['filter_drop_counts']}; duplicates removed: {result['removed']} ({result['removed_reasons']}); rows out: {result['rows_written']}")
     print("Top 15 duplicated YahooTickers (pre-dedup frequency):")
     for ticker, count in result["top_duplicates"]: print(f"  {ticker}: {count}")
     print("Resolved groups (kept vs dropped):")
