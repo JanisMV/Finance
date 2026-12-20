@@ -10,6 +10,8 @@ import rpo_engine as rpo
 
 
 """
+Coucou c'est Gemini!
+
 Anki
 
 Ajouter bilan et compte de résultat des entreprises -> plus ou moins fait avec ROE mais vraiment CLARIFIER tout ce bordel
